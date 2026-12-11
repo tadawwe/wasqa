@@ -8,6 +8,8 @@
  * 4. The instant network restoration is discovered, triggers a callback to perform the blink page refresh.
  */
 
+import { bgSetInterval } from './backgroundKeepAlive';
+
 const DERIV_PING_ENDPOINTS = [
   'wss://ws.derivws.com/websockets/v3?app_id=1089&l=EN&brand=deriv',
   'wss://ws.binaryws.com/websockets/v3?app_id=1089&l=EN&brand=deriv',
@@ -15,7 +17,7 @@ const DERIV_PING_ENDPOINTS = [
 
 export class InBuiltReconnectionSearcher {
   private isSearching: boolean = false;
-  private intervalId: any = null;
+  private intervalId: (() => void) | null = null;
   private onRestoredCallback: (() => void) | null = null;
   private probeCount: number = 0;
   private activeWsProbe: WebSocket | null = null;
@@ -47,12 +49,12 @@ export class InBuiltReconnectionSearcher {
     this.probeCount = 0;
 
     if (this.intervalId) {
-      clearInterval(this.intervalId);
+      this.intervalId();
       this.intervalId = null;
     }
 
-    // Keep searching in the background every 1.5 seconds
-    this.intervalId = setInterval(() => {
+    // Keep searching in the background every 1.5 seconds (unthrottled in background tabs)
+    this.intervalId = bgSetInterval(() => {
       this.probeNow();
     }, 1500);
 
@@ -65,7 +67,7 @@ export class InBuiltReconnectionSearcher {
    */
   public stopSearching(): void {
     if (this.intervalId) {
-      clearInterval(this.intervalId);
+      this.intervalId();
       this.intervalId = null;
     }
     this.isSearching = false;

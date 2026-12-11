@@ -2,6 +2,7 @@ import { ConnectionState, DerivAccount, DerivUserStatus, MarketTick, TradeRecord
 import { VOLATILITY_MARKETS } from '../data/markets';
 import { networkEngine } from './networkEngine';
 import { inBuiltSearcher } from './inBuiltReconnectionSearcher';
+import { bgSetInterval, bgSetTimeout } from './backgroundKeepAlive';
 
 export type DerivWsEventHandler = {
   onConnectionChange?: (state: ConnectionState, error?: string) => void;
@@ -29,9 +30,9 @@ export class DerivWebSocketService {
   private marketWs: WebSocket | null = null;
   private userAppId: string = '33IM5dIMuFaBupAhk042L';
   private token: string = '';
-  private pingIntervalId: any = null;
-  private marketPingIntervalId: any = null;
-  private watchdogIntervalId: any = null;
+  private pingIntervalId: (() => void) | null = null;
+  private marketPingIntervalId: (() => void) | null = null;
+  private watchdogIntervalId: (() => void) | null = null;
   private handlers: DerivWsEventHandler = {};
   private currentSymbol: string = 'R_100';
   private currentGranularity: number = 60;
@@ -40,7 +41,7 @@ export class DerivWebSocketService {
   private reconnectAttempts: number = 0;
   private currentEndpointIndex: number = 0;
   private marketEndpointIndex: number = 0;
-  private simIntervalId: any = null;
+  private simIntervalId: (() => void) | null = null;
   private isSimulated: boolean = false;
   private lastSimQuote: number = 1245.5;
   private activeMarkets: string[] = ['R_100'];
@@ -66,7 +67,7 @@ export class DerivWebSocketService {
   private lastCandlesReceivedTime: Map<string, number> = new Map();
   private candleFallbackTimers: Map<string, any> = new Map();
   private reconnectTimeoutId: any = null;
-  private marketReconnectTimeoutId: any = null;
+  private marketReconnectTimeoutId: (() => void) | null = null;
   private hasInitializedWindowListeners: boolean = false;
   private messageQueue: object[] = [];
   private marketMessageQueue: object[] = [];
@@ -282,8 +283,8 @@ export class DerivWebSocketService {
   }
 
   private startWatchdog(): void {
-    if (this.watchdogIntervalId) clearInterval(this.watchdogIntervalId);
-    this.watchdogIntervalId = setInterval(() => {
+    if (this.watchdogIntervalId) this.watchdogIntervalId();
+    this.watchdogIntervalId = bgSetInterval(() => {
       if (this.isExplicitDisconnect || !this.hasInitiatedConnection || (!this.token && !this.isSimulated)) return;
 
       const now = Date.now();
@@ -558,7 +559,7 @@ export class DerivWebSocketService {
     }
 
     if (this.marketReconnectTimeoutId) {
-      clearTimeout(this.marketReconnectTimeoutId);
+      this.marketReconnectTimeoutId();
       this.marketReconnectTimeoutId = null;
     }
 
@@ -574,8 +575,8 @@ export class DerivWebSocketService {
         this.lastPureTickReceivedTime = Date.now();
         this.lastTickReceivedTime = Date.now();
 
-        if (this.marketPingIntervalId) clearInterval(this.marketPingIntervalId);
-        this.marketPingIntervalId = setInterval(() => {
+        if (this.marketPingIntervalId) this.marketPingIntervalId();
+        this.marketPingIntervalId = bgSetInterval(() => {
           if (this.marketWs && this.marketWs.readyState === WebSocket.OPEN) {
             try {
               this.marketWs.send(JSON.stringify({ ping: 1 }));
@@ -647,7 +648,7 @@ export class DerivWebSocketService {
 
       mWs.onclose = () => {
         if (this.marketPingIntervalId) {
-          clearInterval(this.marketPingIntervalId);
+          this.marketPingIntervalId();
           this.marketPingIntervalId = null;
         }
         if (this.marketWs === mWs) {
@@ -655,7 +656,7 @@ export class DerivWebSocketService {
         }
         if (!this.isExplicitDisconnect && !this.isSimulated && this.hasInitiatedConnection && !this.marketReconnectTimeoutId) {
           this.marketEndpointIndex = (this.marketEndpointIndex + 1) % DERIV_WS_ENDPOINTS.length;
-          this.marketReconnectTimeoutId = setTimeout(() => {
+          this.marketReconnectTimeoutId = bgSetTimeout(() => {
             this.marketReconnectTimeoutId = null;
             this.connectMarketFeed();
           }, 1200);
@@ -663,7 +664,7 @@ export class DerivWebSocketService {
       };
     } catch {
       if (!this.isExplicitDisconnect && !this.isSimulated && this.hasInitiatedConnection && !this.marketReconnectTimeoutId) {
-        this.marketReconnectTimeoutId = setTimeout(() => {
+        this.marketReconnectTimeoutId = bgSetTimeout(() => {
           this.marketReconnectTimeoutId = null;
           this.connectMarketFeed();
         }, 1500);
@@ -673,11 +674,11 @@ export class DerivWebSocketService {
 
   private cleanupMarketWs(): void {
     if (this.marketReconnectTimeoutId) {
-      clearTimeout(this.marketReconnectTimeoutId);
+      this.marketReconnectTimeoutId();
       this.marketReconnectTimeoutId = null;
     }
     if (this.marketPingIntervalId) {
-      clearInterval(this.marketPingIntervalId);
+      this.marketPingIntervalId();
       this.marketPingIntervalId = null;
     }
     this.marketMessageQueue = [];
@@ -1505,7 +1506,7 @@ export class DerivWebSocketService {
   private startPing(): void {
     this.stopPing();
     // Deriv WebSocket heartbeat ping every 3.0s
-    this.pingIntervalId = setInterval(() => {
+    this.pingIntervalId = bgSetInterval(() => {
       if (this.isExplicitDisconnect) return;
 
       if (this.ws && this.ws.readyState === WebSocket.OPEN) {
@@ -1534,7 +1535,7 @@ export class DerivWebSocketService {
 
   private stopPing(): void {
     if (this.pingIntervalId) {
-      clearInterval(this.pingIntervalId);
+      this.pingIntervalId();
       this.pingIntervalId = null;
     }
   }
@@ -1913,10 +1914,10 @@ export class DerivWebSocketService {
     });
 
     if (this.simIntervalId) {
-      clearInterval(this.simIntervalId);
+      this.simIntervalId();
       this.simIntervalId = null;
     }
-    this.simIntervalId = setInterval(() => {
+    this.simIntervalId = bgSetInterval(() => {
       const nowSec = Math.floor(Date.now() / 1000);
       const gran = this.currentGranularity || 60;
       const barAligned = nowSec - (nowSec % gran);
@@ -1984,7 +1985,7 @@ export class DerivWebSocketService {
 
   private stopSimulation(): void {
     if (this.simIntervalId) {
-      clearInterval(this.simIntervalId);
+      this.simIntervalId();
       this.simIntervalId = null;
     }
     this.isSimulated = false;

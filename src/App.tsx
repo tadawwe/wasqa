@@ -42,6 +42,13 @@ import { AlertCircle, CheckCircle2, TrendingUp, KeyRound, Sparkles, RefreshCw } 
 import { SmcAnalysisResult, calculateSMC, DEFAULT_SMC_CONFIG, SmcIndicatorConfig } from './indicators/smcIndicator';
 import { autoRecoveryStorage } from './services/autoRecoveryStorage';
 import { inBuiltSearcher } from './services/inBuiltReconnectionSearcher';
+import {
+  bgSetInterval,
+  bgSetTimeout,
+  bgSleep,
+  enableBackgroundKeepAlive,
+  disableBackgroundKeepAlive,
+} from './services/backgroundKeepAlive';
 
 import { getTradeProfit, playEscalationChime, isVirtualRecord } from './utils/tradeUtils';
 export { getTradeProfit, isVirtualRecord };
@@ -679,14 +686,24 @@ export default function App() {
   const selectedStrategyRef = useRef(selectedStrategy);
   selectedStrategyRef.current = selectedStrategy;
 
-  const ticksRef = useRef<MarketTick[]>([]);
-  ticksRef.current = ticks;
+  const ticksRef = useRef<MarketTick[]>(ticks);
 
   const tradeRecordsRef = useRef<TradeRecord[]>([]);
   tradeRecordsRef.current = tradeRecords;
 
-  const candlesRef = useRef<CandleData[]>([]);
-  candlesRef.current = candles;
+  const candlesRef = useRef<CandleData[]>(candles);
+
+  // Sync browser background keep-alive (silent audio exemption, Wake Lock, Web Lock) with auto-trading state
+  useEffect(() => {
+    if (isAutoTrading) {
+      enableBackgroundKeepAlive();
+    } else {
+      disableBackgroundKeepAlive();
+    }
+    return () => {
+      disableBackgroundKeepAlive();
+    };
+  }, [isAutoTrading]);
 
   // Strict Virtual Features Synchronization:
   // Whenever any virtual feature is not enabled, ensure its tracking state is immediately deactivated and reset
@@ -2090,10 +2107,12 @@ export default function App() {
               marketTicksRef.current[targetSymbol] = liveTick;
               marketTickReceivedAtRef.current[targetSymbol] = Date.now();
               if (targetSymbol === p.symbol) {
-                setTicks((prev) => {
-                  const updated = [...prev, liveTick];
-                  return updated.length > 50 ? updated.slice(-50) : updated;
-                });
+                const updatedRaw = [...ticksRef.current, liveTick];
+                const updated = updatedRaw.length > 50 ? updatedRaw.slice(-50) : updatedRaw;
+                ticksRef.current = updated;
+                if (typeof document === 'undefined' || !document.hidden) {
+                  setTicks(updated);
+                }
               }
             } else if (latestCandleClose !== undefined) {
               lastQuote = latestCandleClose;
@@ -4090,11 +4109,11 @@ export default function App() {
             } else {
               minNextSignalCandleEpochRef.current = 0;
               marketMinNextSignalCandleEpochRef.current[tradeSymbolV] = 0;
-              if (secondInCandle >= 58 && isShiftActiveAtTrade && !isSwitchActiveAtTrade && !isHookActiveAtTrade && isAutoTradingRef.current && !isPausedAwaitingSignalRef.current) {
+              if ((secondInCandle >= 58 || secondInCandle <= 3) && isShiftActiveAtTrade && !isSwitchActiveAtTrade && !isHookActiveAtTrade && isAutoTradingRef.current && !isPausedAwaitingSignalRef.current) {
                 // Immediately execute next Virtual Shift trade at 59s if Post-Martingale did NOT pause!
                 const tradeDirV = (finishedTrade.contractType === 'PUT' ? 'PUT' : 'CALL') as 'CALL' | 'PUT';
                 pending59sReentryMarketsRef.current.add(tradeSymbolV);
-                setTimeout(() => {
+                bgSetTimeout(() => {
                   pending59sReentryMarketsRef.current.delete(tradeSymbolV);
                   if (!isAutoTradingRef.current || selectedStrategyRef.current.id !== 'smc_structure_confluence' || isPausedAwaitingSignalRef.current) return;
                   if (checkTakeProfitAndStopLoss(tradeRecordsRef.current)) return;
@@ -4102,7 +4121,8 @@ export default function App() {
                   marketPendingBreaksRef.current[tradeSymbolV] = null;
                   if (tradeSymbolV === paramsRef.current.symbol) pendingStructureBreakRef.current = null;
                   const curSec = Math.floor(Date.now() / 1000);
-                  const wallEpoch = curSec - (curSec % 60);
+                  const curRem = curSec % 60;
+                  const wallEpoch = curRem <= 3 ? (curSec - curRem - 60) : (curSec - curRem);
                   lastExecutedCandleEpochRef.current = wallEpoch;
                   marketLastExecutedCandleEpochRef.current[tradeSymbolV] = wallEpoch;
                   const smcNow = tradeSymbolV === paramsRef.current.symbol ? latestSmcResultRef.current : marketSmcRef.current[tradeSymbolV];
@@ -5034,9 +5054,9 @@ export default function App() {
           const stoppedIndivByTpSl = !isVirtualRecord(resolvedFinishedTrade) ? checkTakeProfitAndStopLoss(resolvedSnapshot) : false;
           if (!stoppedIndivByTpSl && !isPausedForMarket && isAutoTradingRef.current && selectedStrategyRef.current.id === 'smc_structure_confluence' && !updatedMState.isPausedAwaitingSignal) {
             const reentryDir = (finishedTrade.contractType === 'PUT' ? 'PUT' : 'CALL') as 'CALL' | 'PUT';
-            if (secondInCandle >= 58) {
+            if (secondInCandle >= 58 || secondInCandle <= 3) {
               pending59sReentryMarketsRef.current.add(tradeSymbol);
-              setTimeout(() => {
+              bgSetTimeout(() => {
                 pending59sReentryMarketsRef.current.delete(tradeSymbol);
                 if (!isAutoTradingRef.current || selectedStrategyRef.current.id !== 'smc_structure_confluence' || marketMartingaleStatesRef.current[tradeSymbol]?.isPausedAwaitingSignal) return;
                 if (checkTakeProfitAndStopLoss(tradeRecordsRef.current)) return;
@@ -5044,7 +5064,8 @@ export default function App() {
                 marketPendingBreaksRef.current[tradeSymbol] = null;
                 if (tradeSymbol === paramsRef.current.symbol) pendingStructureBreakRef.current = null;
                 const curSec = Math.floor(Date.now() / 1000);
-                const wallEpoch = curSec - (curSec % 60);
+                const curRem = curSec % 60;
+                const wallEpoch = curRem <= 3 ? (curSec - curRem - 60) : (curSec - curRem);
                 marketLastExecutedCandleEpochRef.current[tradeSymbol] = wallEpoch;
                 const smcNow = tradeSymbol === paramsRef.current.symbol ? latestSmcResultRef.current : marketSmcRef.current[tradeSymbol];
                 const trendDir = smcNow?.currentTrend === 'BEARISH' ? 'PUT' : (smcNow?.currentTrend === 'BULLISH' ? 'CALL' : null);
@@ -5686,9 +5707,9 @@ export default function App() {
             const reentrySym = finishedTrade.symbol || p.symbol;
             const reentryDir = tradeDirInInter;
             const curSecInCandleInter = Math.floor(Date.now() / 1000) % 60;
-            if (curSecInCandleInter >= 58) {
+            if (curSecInCandleInter >= 58 || curSecInCandleInter <= 3) {
               pending59sReentryMarketsRef.current.add(reentrySym);
-              setTimeout(() => {
+              bgSetTimeout(() => {
                 pending59sReentryMarketsRef.current.delete(reentrySym);
                 if (!isAutoTradingRef.current || selectedStrategyRef.current.id !== 'smc_structure_confluence' || isPausedAwaitingSignalRef.current) return;
                 if (checkTakeProfitAndStopLoss(tradeRecordsRef.current)) return;
@@ -5696,7 +5717,8 @@ export default function App() {
                 marketPendingBreaksRef.current[reentrySym] = null;
                 if (reentrySym === paramsRef.current.symbol) pendingStructureBreakRef.current = null;
                 const curSec = Math.floor(Date.now() / 1000);
-                const wallEpoch = curSec - (curSec % 60);
+                const curRem = curSec % 60;
+                const wallEpoch = curRem <= 3 ? (curSec - curRem - 60) : (curSec - curRem);
                 lastExecutedCandleEpochRef.current = wallEpoch;
                 marketLastExecutedCandleEpochRef.current[reentrySym] = wallEpoch;
                 const smcNow = reentrySym === paramsRef.current.symbol ? latestSmcResultRef.current : marketSmcRef.current[reentrySym];
@@ -6065,9 +6087,9 @@ export default function App() {
 
           const stoppedStdByTpSl = !isVirtualRecord(resolvedFinishedTrade) ? checkTakeProfitAndStopLoss(resolvedSnapshot) : false;
           if (!stoppedStdByTpSl && isAutoTradingRef.current && selectedStrategyRef.current.id === 'smc_structure_confluence' && !isPausedAwaitingSignalRef.current) {
-            if (secondInCandle >= 58) {
+            if (secondInCandle >= 58 || secondInCandle <= 3) {
               pending59sReentryMarketsRef.current.add(tradeSymbol);
-              setTimeout(() => {
+              bgSetTimeout(() => {
                 pending59sReentryMarketsRef.current.delete(tradeSymbol);
                 if (!isAutoTradingRef.current || selectedStrategyRef.current.id !== 'smc_structure_confluence' || isPausedAwaitingSignalRef.current) return;
                 if (checkTakeProfitAndStopLoss(tradeRecordsRef.current)) return;
@@ -6075,7 +6097,8 @@ export default function App() {
                 marketPendingBreaksRef.current[tradeSymbol] = null;
                 if (tradeSymbol === paramsRef.current.symbol) pendingStructureBreakRef.current = null;
                 const curSec = Math.floor(Date.now() / 1000);
-                const wallEpoch = curSec - (curSec % 60);
+                const curRem = curSec % 60;
+                const wallEpoch = curRem <= 3 ? (curSec - curRem - 60) : (curSec - curRem);
                 lastExecutedCandleEpochRef.current = wallEpoch;
                 marketLastExecutedCandleEpochRef.current[tradeSymbol] = wallEpoch;
                 const smcNow = tradeSymbol === paramsRef.current.symbol ? latestSmcResultRef.current : marketSmcRef.current[tradeSymbol];
@@ -6267,7 +6290,7 @@ export default function App() {
           symbol: tradeSymbol,
           expiresAt: Date.now() + 12000,
         });
-        setTimeout(() => {
+        bgSetTimeout(() => {
           if (pendingBrokerSettlementRef.current.delete(contractIdNum)) {
             triggerPostSettlementExecutionRef.current(tradeSymbol);
           }
@@ -6284,7 +6307,7 @@ export default function App() {
       // Immediately check WebSocket and verify that particular contract on Deriv
       if (contractIdNum && !isNaN(contractIdNum)) {
         [0, 700, 1500, 2500, 3800, 5200, 7000, 9000].forEach((delayMs) => {
-          setTimeout(() => {
+          bgSetTimeout(() => {
             if (!derivOfficialSettledIdsRef.current.has(contractIdNum)) {
               derivWs.requestContractStatus(contractIdNum);
             }
@@ -6392,7 +6415,7 @@ export default function App() {
               }
 
               if (attempt < 9 && !derivOfficialSettledIdsRef.current.has(contractIdNum)) {
-                await new Promise((r) => setTimeout(r, 750));
+                await bgSleep(750);
               }
             }
           } catch (fetchErr) {
@@ -6426,10 +6449,12 @@ export default function App() {
             marketTicksRef.current[tradeSymbol] = liveTick;
             marketTickReceivedAtRef.current[tradeSymbol] = Date.now();
             if (tradeSymbol === paramsRef.current.symbol) {
-              setTicks((prev) => {
-                const updated = [...prev, liveTick];
-                return updated.length > 50 ? updated.slice(-50) : updated;
-              });
+              const updatedRaw = [...ticksRef.current, liveTick];
+              const updated = updatedRaw.length > 50 ? updatedRaw.slice(-50) : updatedRaw;
+              ticksRef.current = updated;
+              if (typeof document === 'undefined' || !document.hidden) {
+                setTicks(updated);
+              }
             }
           } else {
             resolvedExit = cachedQuote ?? latestCandleClose ?? entryBarrier;
@@ -6437,7 +6462,7 @@ export default function App() {
           pendingBrokerSettlementRef.current.delete(contractIdNum);
           settlingVirtualContractsRef.current.delete(contractIdNum);
           finalizeSettlement(resolvedExit);
-          setTimeout(() => {
+          bgSetTimeout(() => {
             triggerPostSettlementExecutionRef.current(tradeSymbol);
           }, 0);
         } finally {
@@ -6518,17 +6543,13 @@ export default function App() {
 
       const nowSec = Math.floor(Date.now() / 1000);
       const secondInCandle = nowSec % 60;
-      const wallCandleEpoch = nowSec - secondInCandle;
+      const rawWallCandleEpoch = nowSec - secondInCandle;
+      const prevCandleEpoch = rawWallCandleEpoch - 60;
       const primaryLatestCandleEpoch =
-        candlesRef.current.length > 0 ? candlesRef.current[candlesRef.current.length - 1].epoch : wallCandleEpoch;
+        candlesRef.current.length > 0 ? candlesRef.current[candlesRef.current.length - 1].epoch : rawWallCandleEpoch;
 
       // When waiting for a new signal after a win or Post-Martingale pause in global mode, do not evaluate candles until minNextSignalCandleEpoch is reached
-      if (!isIndiv && minNextSignalCandleEpochRef.current > 0 && Math.max(primaryLatestCandleEpoch, wallCandleEpoch) < minNextSignalCandleEpochRef.current) {
-        return;
-      }
-
-      // Prevent arming or executing if we already executed a trade on this 59s candle in global mode
-      if (!isIndiv && lastExecutedCandleEpochRef.current === wallCandleEpoch) {
+      if (!isIndiv && minNextSignalCandleEpochRef.current > 0 && Math.max(primaryLatestCandleEpoch, rawWallCandleEpoch) < minNextSignalCandleEpochRef.current) {
         return;
       }
 
@@ -6572,9 +6593,41 @@ export default function App() {
           )
         : new Set<string>();
 
+      // Brief 3-second catch-up window after :59s so a momentary OS sleep when minimized never drops an armed SMC breakout or recovery step
+      const isGraceCatchUpWindow =
+        secondInCandle <= 3 &&
+        autoTraderStartCandleEpochRef.current > 0 &&
+        autoTraderStartCandleEpochRef.current <= prevCandleEpoch;
+      const hasMissed59sSmcAction =
+        isGraceCatchUpWindow &&
+        (
+          (isLockedInPostMartingale &&
+            activeLockedMarket &&
+            !isTradeRunningOnSymbol(activeLockedMarket.symbol) &&
+            lastExecutedCandleEpochRef.current < prevCandleEpoch) ||
+          symbolsToScan.some((sym) => {
+            if (isTradeRunningOnSymbol(sym)) return false;
+            const lastExec = isIndiv
+              ? (marketLastExecutedCandleEpochRef.current[sym] || 0)
+              : lastExecutedCandleEpochRef.current;
+            if (lastExec >= prevCandleEpoch) return false;
+            if (activeNextCandleMartingaleSyms.has(sym)) return true;
+            const pBreak =
+              marketPendingBreaksRef.current[sym] ||
+              (sym === paramsRef.current.symbol ? pendingStructureBreakRef.current : null);
+            return Boolean(pBreak && pBreak.candleEpoch <= prevCandleEpoch);
+          })
+        );
+      const wallCandleEpoch = hasMissed59sSmcAction ? prevCandleEpoch : rawWallCandleEpoch;
+
+      // Prevent arming or executing if we already executed a trade on this 59s candle in global mode
+      if (!isIndiv && lastExecutedCandleEpochRef.current === wallCandleEpoch) {
+        return;
+      }
+
       // STRICT 59-SECOND EXECUTION GATE:
-      // During 00s..58s, ONLY scan & arm forming BOS/CHoCH breakouts (never execute before 59s).
-      if (secondInCandle < 59) {
+      // During 00s..58s, ONLY scan & arm forming BOS/CHoCH breakouts (never execute before 59s, except 0..3s catch-up if :59s was delayed while minimized).
+      if (secondInCandle < 59 && !hasMissed59sSmcAction) {
         const secTo59 = 59 - secondInCandle;
 
         if (isLockedInPostMartingale && activeLockedMarket && !isTradeRunningOnSymbol(activeLockedMarket.symbol)) {
@@ -7172,6 +7225,11 @@ export default function App() {
       const nowSec = Math.floor(Date.now() / 1000);
       const secondInCandle = nowSec % 60;
       const currentCandleEpoch = nowSec - secondInCandle;
+      const prevCandleEpoch = currentCandleEpoch - 60;
+      const isGraceCatchUpWindow =
+        secondInCandle <= 3 &&
+        autoTraderStartCandleEpochRef.current > 0 &&
+        autoTraderStartCandleEpochRef.current <= prevCandleEpoch;
 
       // Determine active target symbols
       const isMulti = multiMarketEnabledRef.current;
@@ -7199,8 +7257,12 @@ export default function App() {
         return !isAwaitingBrokerSettlement(isIndiv ? sym : undefined);
       });
 
-      // Continuous Trade places & settles trades strictly at 59 seconds candle time
-      if (secondInCandle < 59 && !hasPendingContinuousCandle) {
+      const hasMissedPrevContinuousCandle =
+        isGraceCatchUpWindow &&
+        targetSymbols.some((sym) => (continuousCandleEpochTradedRef.current[sym] || 0) < prevCandleEpoch);
+
+      // Continuous Trade places & settles trades strictly at 59 seconds candle time (with 0..3s catch-up if OS sleep delayed :59s while minimized)
+      if (secondInCandle < 59 && !hasPendingContinuousCandle && !hasMissedPrevContinuousCandle) {
         const secTo59 = 59 - secondInCandle;
         const sym = targetSymbols[0] || paramsRef.current.symbol;
         const mDef = VOLATILITY_MARKETS.find((m) => m.symbol === sym);
@@ -7213,7 +7275,7 @@ export default function App() {
         return;
       }
 
-      // At second 59 (or pending virtual spot resolution):
+      // At second 59 (or pending virtual spot resolution / brief 0..3s missed-boundary catch-up):
       for (const sym of targetSymbols) {
         const mDef = VOLATILITY_MARKETS.find((m) => m.symbol === sym) || {
           symbol: sym,
@@ -7232,12 +7294,16 @@ export default function App() {
         if (pendingEntry && !hasValidPendingForSym) {
           delete pendingContinuousCandleRef.current[sym];
         }
-        if (secondInCandle < 59 && !hasValidPendingForSym) {
+        const hasMissedPrevForSym =
+          isGraceCatchUpWindow && (continuousCandleEpochTradedRef.current[sym] || 0) < prevCandleEpoch;
+        if (secondInCandle < 59 && !hasValidPendingForSym && !hasMissedPrevForSym) {
           continue;
         }
 
         const effectiveCandleEpoch = (secondInCandle < 59 && hasValidPendingForSym && pendingEntry)
           ? pendingEntry.candleEpoch
+          : (secondInCandle < 59 && hasMissedPrevForSym)
+          ? prevCandleEpoch
           : currentCandleEpoch;
 
         const lastCandleTraded = continuousCandleEpochTradedRef.current[sym] || 0;
@@ -7591,7 +7657,7 @@ export default function App() {
         chosenType = 'PUT';
       } else {
         setBotStatusMessage('Monitoring tick momentum... waiting for 3 consecutive directional ticks.');
-        setTimeout(() => {
+        bgSetTimeout(() => {
           if (isAutoTradingRef.current) evaluateAndTriggerAutoStrategyRef.current();
         }, 1200);
         return;
@@ -7621,14 +7687,14 @@ export default function App() {
   checkAndExecuteSmcBreakRef.current = checkAndExecuteSmcBreak;
   checkAndExecuteContinuousTradeRef.current = checkAndExecuteContinuousTrade;
 
-  // Active trade 59-second settlement & SMC structure monitoring engine
+  // Active trade 59-second settlement & SMC structure monitoring engine (Web Worker driven so minimized windows never pause)
   useEffect(() => {
     let lastScanSec = 0;
 
-    const interval = setInterval(() => {
+    const runTradingEngineTick = () => {
+      const isPageHidden = typeof document !== 'undefined' && document.hidden;
       const nowSec = Math.floor(Date.now() / 1000);
       const secondInCandle = nowSec % 60;
-      const currentCandleEpoch = nowSec - secondInCandle;
 
       // Auto-heal and auto-settle expired open trades in tradeRecordsRef at candle timer :59s:
       for (const rec of tradeRecordsRef.current) {
@@ -7664,7 +7730,9 @@ export default function App() {
             }
           }
         }
-        setActiveTradeCountdown(minRemaining === Infinity ? 0 : minRemaining);
+        if (!isPageHidden) {
+          setActiveTradeCountdown(minRemaining === Infinity ? 0 : minRemaining);
+        }
       } else {
         const openTrade = activeTradeRef.current;
         if (openTrade && openTrade.status === 'open') {
@@ -7673,7 +7741,9 @@ export default function App() {
           }
           const targetSettleSec = getTradeTargetSettleSec(openTrade);
           const remaining = Math.max(0, targetSettleSec - nowSec);
-          setActiveTradeCountdown(remaining);
+          if (!isPageHidden) {
+            setActiveTradeCountdown(remaining);
+          }
 
           if (nowSec >= targetSettleSec) {
             settleOpenTrade(openTrade);
@@ -7703,42 +7773,45 @@ export default function App() {
           checkAndExecuteContinuousTradeRef.current();
         }
 
-        // Update real-time scan status across all volatility markets
-        const scanItems: Record<string, MultiMarketScanItem> = {};
-        const secRemaining = Math.max(0, 60 - secondInCandle);
+        // Update real-time scan status across all volatility markets (skip redundant React grid re-renders while minimized)
+        if (!isPageHidden) {
+          const scanItems: Record<string, MultiMarketScanItem> = {};
+          const secRemaining = Math.max(0, 60 - secondInCandle);
 
-        VOLATILITY_MARKETS.forEach((m) => {
-          const sym = m.symbol;
-          const cList = sym === paramsRef.current.symbol ? candlesRef.current : marketCandlesRef.current[sym] || [];
-          const q =
-            sym === paramsRef.current.symbol && ticksRef.current.length > 0
-              ? ticksRef.current[ticksRef.current.length - 1].quote
-              : (marketTicksRef.current[sym]?.quote ?? (cList.length > 0 ? cList[cList.length - 1].close : m.basePrice));
-          const smc = sym === paramsRef.current.symbol ? latestSmcResultRef.current : marketSmcRef.current[sym];
-          const armed =
-            marketPendingBreaksRef.current[sym] ||
-            (sym === paramsRef.current.symbol ? pendingStructureBreakRef.current : null);
-          const isTradedNow = activeTradesRef.current.has(sym) || activeTradeRef.current?.symbol === sym;
-          const isSelected = selectedMarketsRef.current.includes(sym);
+          VOLATILITY_MARKETS.forEach((m) => {
+            const sym = m.symbol;
+            const cList = sym === paramsRef.current.symbol ? candlesRef.current : marketCandlesRef.current[sym] || [];
+            const q =
+              sym === paramsRef.current.symbol && ticksRef.current.length > 0
+                ? ticksRef.current[ticksRef.current.length - 1].quote
+                : (marketTicksRef.current[sym]?.quote ?? (cList.length > 0 ? cList[cList.length - 1].close : m.basePrice));
+            const smc = sym === paramsRef.current.symbol ? latestSmcResultRef.current : marketSmcRef.current[sym];
+            const armed =
+              marketPendingBreaksRef.current[sym] ||
+              (sym === paramsRef.current.symbol ? pendingStructureBreakRef.current : null);
+            const isTradedNow = activeTradesRef.current.has(sym) || activeTradeRef.current?.symbol === sym;
+            const isSelected = selectedMarketsRef.current.includes(sym);
 
-          scanItems[sym] = {
-            symbol: sym,
-            name: m.name,
-            shortName: m.shortName,
-            category: m.category,
-            lastQuote: q,
-            trend: smc?.currentTrend === 'BULLISH' ? 'BULLISH' : smc?.currentTrend === 'BEARISH' ? 'BEARISH' : 'NEUTRAL',
-            activeSwingHigh: smc?.activeSwingHigh?.price,
-            activeSwingLow: smc?.activeSwingLow?.price,
-            armedBreak: armed,
-            status: isTradedNow ? 'trading' : armed ? 'armed' : isAutoTradingRef.current && isSelected ? 'scanning' : 'idle',
-            candleRemaining: secRemaining,
-          };
-        });
-        setMarketScanStatus(scanItems);
+            scanItems[sym] = {
+              symbol: sym,
+              name: m.name,
+              shortName: m.shortName,
+              category: m.category,
+              lastQuote: q,
+              trend: smc?.currentTrend === 'BULLISH' ? 'BULLISH' : smc?.currentTrend === 'BEARISH' ? 'BEARISH' : 'NEUTRAL',
+              activeSwingHigh: smc?.activeSwingHigh?.price,
+              activeSwingLow: smc?.activeSwingLow?.price,
+              armedBreak: armed,
+              status: isTradedNow ? 'trading' : armed ? 'armed' : isAutoTradingRef.current && isSelected ? 'scanning' : 'idle',
+              candleRemaining: secRemaining,
+            };
+          });
+          setMarketScanStatus(scanItems);
+        }
 
         // Informative live status update when actively monitoring
         if (
+          !isPageHidden &&
           isAutoTradingRef.current &&
           (isIndiv || (!activeTradeRef.current && !isExecutingTradeRef.current)) &&
           nowSec % 2 === 0
@@ -7824,9 +7897,53 @@ export default function App() {
           }
         }
       }
-    }, 100);
+    };
 
-    return () => clearInterval(interval);
+    const stopEngineInterval = bgSetInterval(runTradingEngineTick, 100);
+
+    const handleResumeFromBackground = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      // Flush live ticks & candles accumulated synchronously while minimized back into React/chart view
+      if (ticksRef.current.length > 0) {
+        setTicks([...ticksRef.current]);
+      }
+      if (candlesRef.current.length > 0) {
+        setCandles([...candlesRef.current]);
+      }
+      lastScanSec = 0;
+      runTradingEngineTick();
+
+      if (!isLoggedOutRef.current && (accountRef.current || sessionAuthRef.current)) {
+        if (isAutoTradingRef.current) {
+          enableBackgroundKeepAlive();
+        }
+        if (derivWs.getSilentSec() >= 4 && !derivWs.getIsSimulated()) {
+          derivWs.subscribeTicks(paramsRef.current.symbol);
+          fetchCandlesForMarket(paramsRef.current.symbol);
+          if (multiMarketEnabledRef.current && selectedMarketsRef.current.length > 0) {
+            derivWs.subscribeMultiMarkets(selectedMarketsRef.current, candleGranularityRef.current || 60);
+          }
+        }
+        if (activeTradeRef.current || activeTradesRef.current.size > 0) {
+          reconcileRunningTradeAfterReloadRef.current();
+        }
+      }
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleResumeFromBackground);
+    }
+    window.addEventListener('pageshow', handleResumeFromBackground);
+    window.addEventListener('focus', handleResumeFromBackground);
+
+    return () => {
+      stopEngineInterval();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleResumeFromBackground);
+      }
+      window.removeEventListener('pageshow', handleResumeFromBackground);
+      window.removeEventListener('focus', handleResumeFromBackground);
+    };
   }, [settleOpenTrade, calculateCurrentStake, getTradeTargetSettleSec]);
 
   /**
@@ -9248,7 +9365,7 @@ export default function App() {
   // Network Watchdog:
   // User requested: "If the system is disconnected, it should apply a back-end refresh immediately."
   useEffect(() => {
-    const watchdogInterval = setInterval(() => {
+    const stopWatchdogInterval = bgSetInterval(() => {
       if (isLoggedOutRef.current || (!accountRef.current && !sessionAuthRef.current)) return;
       const timeSinceMount = (Date.now() - mountTimeRef.current) / 1000;
       if (timeSinceMount < 4.0) return; // Allow initial mount and socket handshake to complete
@@ -9286,7 +9403,7 @@ export default function App() {
     window.addEventListener('offline', handleOffline);
 
     return () => {
-      clearInterval(watchdogInterval);
+      stopWatchdogInterval();
       window.removeEventListener('offline', handleOffline);
     };
   }, [connectionState, networkSignal]);
@@ -9447,27 +9564,27 @@ export default function App() {
         const activeGran = candleGranularityRef.current || 60;
         const tickBucket = tick.epoch - (tick.epoch % activeGran);
         if (tickSym === paramsRef.current.symbol) {
-          setTicks((prev) => {
-            const updated = [...prev, tick];
-            return updated.length > 50 ? updated.slice(-50) : updated;
-          });
+          const isHiddenNow = typeof document !== 'undefined' && document.hidden;
+          const nextTicksRaw = [...ticksRef.current, tick];
+          const nextTicks = nextTicksRaw.length > 50 ? nextTicksRaw.slice(-50) : nextTicksRaw;
+          ticksRef.current = nextTicks;
+          if (!isHiddenNow) {
+            setTicks(nextTicks);
+          }
 
-          setCandles((prev) => {
-            if (prev.length === 0) {
-              // Wait for onCandles to deliver the full historical bars
-              return prev;
-            }
-            const lastCandle = prev[prev.length - 1];
+          const prevCandles = candlesRef.current;
+          if (prevCandles.length > 0) {
+            const lastCandle = prevCandles[prevCandles.length - 1];
+            let nextCandles: CandleData[] | null = null;
             if (lastCandle.epoch === tickBucket) {
-              const updated = [...prev];
+              const updated = [...prevCandles];
               updated[updated.length - 1] = {
                 ...lastCandle,
                 high: Math.max(lastCandle.high, tick.quote),
                 low: Math.min(lastCandle.low, tick.quote),
                 close: tick.quote,
               };
-              candlesRef.current = updated;
-              return updated;
+              nextCandles = updated;
             } else if (tickBucket > lastCandle.epoch) {
               const newCandle: CandleData = {
                 epoch: tickBucket,
@@ -9476,13 +9593,16 @@ export default function App() {
                 low: tick.quote,
                 close: tick.quote,
               };
-              const updated = [...prev, newCandle];
-              const trimmed = updated.length > 180 ? updated.slice(-180) : updated;
-              candlesRef.current = trimmed;
-              return trimmed;
+              const updated = [...prevCandles, newCandle];
+              nextCandles = updated.length > 180 ? updated.slice(-180) : updated;
             }
-            return prev;
-          });
+            if (nextCandles) {
+              candlesRef.current = nextCandles;
+              if (!isHiddenNow) {
+                setCandles(nextCandles);
+              }
+            }
+          }
         }
 
         // Also update background market candles for this symbol
@@ -9513,10 +9633,14 @@ export default function App() {
           }
         }
 
-        // Calculate SMC for this symbol if active using user's selected swing point
+        // Calculate SMC synchronously for this symbol so minimized tabs never depend on chart repaints
         const symCandles = tickSym === paramsRef.current.symbol ? candlesRef.current : marketCandlesRef.current[tickSym];
         if (symCandles && symCandles.length >= 10) {
-          marketSmcRef.current[tickSym] = calculateSMC(symCandles, smcConfigRef.current);
+          const computedSmc = calculateSMC(symCandles, smcConfigRef.current);
+          marketSmcRef.current[tickSym] = computedSmc;
+          if (tickSym === paramsRef.current.symbol) {
+            latestSmcResultRef.current = computedSmc;
+          }
         }
 
         if (isAutoTradingRef.current) {
@@ -9549,6 +9673,9 @@ export default function App() {
         if (newCandles.length >= 10) {
           const computedSmc = calculateSMC(newCandles, smcConfigRef.current);
           marketSmcRef.current[targetSym] = computedSmc;
+          if (targetSym === paramsRef.current.symbol) {
+            latestSmcResultRef.current = computedSmc;
+          }
           if (markNextCandlesStructuresHistoricalRef.current) {
             (computedSmc.structures || []).forEach((s) => tradedStructureIdsRef.current.add(s.id));
           }
@@ -9593,10 +9720,12 @@ export default function App() {
           marketTicksRef.current[sym] = synthTick;
           marketTickReceivedAtRef.current[sym] = now;
           if (sym === paramsRef.current.symbol) {
-            setTicks((prev) => {
-              const updated = [...prev, synthTick];
-              return updated.length > 50 ? updated.slice(-50) : updated;
-            });
+            const nextTicksRaw = [...ticksRef.current, synthTick];
+            const nextTicks = nextTicksRaw.length > 50 ? nextTicksRaw.slice(-50) : nextTicksRaw;
+            ticksRef.current = nextTicks;
+            if (typeof document === 'undefined' || !document.hidden) {
+              setTicks(nextTicks);
+            }
           }
         }
 
@@ -9633,24 +9762,24 @@ export default function App() {
         }
 
         if (sym === paramsRef.current.symbol) {
+          const isHiddenNow = typeof document !== 'undefined' && document.hidden;
           setIsLoadingCandles(false);
-          setCandles((prev) => {
-            if (prev.length === 0) {
-              const single = [
-                {
-                  epoch: ohlcTime,
-                  open: ohlc.open,
-                  high: ohlc.high,
-                  low: ohlc.low,
-                  close: ohlc.close,
-                },
-              ];
-              candlesRef.current = single;
-              return single;
-            }
-            const last = prev[prev.length - 1];
+          const prevCandles = candlesRef.current;
+          let nextCandles: CandleData[] | null = null;
+          if (prevCandles.length === 0) {
+            nextCandles = [
+              {
+                epoch: ohlcTime,
+                open: ohlc.open,
+                high: ohlc.high,
+                low: ohlc.low,
+                close: ohlc.close,
+              },
+            ];
+          } else {
+            const last = prevCandles[prevCandles.length - 1];
             if (last.epoch === ohlcTime) {
-              const updated = [...prev];
+              const updated = [...prevCandles];
               updated[updated.length - 1] = {
                 epoch: ohlcTime,
                 open: ohlc.open,
@@ -9658,11 +9787,10 @@ export default function App() {
                 low: Math.min(last.low, ohlc.low),
                 close: ohlc.close,
               };
-              candlesRef.current = updated;
-              return updated;
+              nextCandles = updated;
             } else if (ohlcTime > last.epoch) {
               const updated = [
-                ...prev,
+                ...prevCandles,
                 {
                   epoch: ohlcTime,
                   open: ohlc.open,
@@ -9671,12 +9799,20 @@ export default function App() {
                   close: ohlc.close,
                 },
               ];
-              const trimmed = updated.length > 180 ? updated.slice(-180) : updated;
-              candlesRef.current = trimmed;
-              return trimmed;
+              nextCandles = updated.length > 180 ? updated.slice(-180) : updated;
             }
-            return prev;
-          });
+          }
+          if (nextCandles) {
+            candlesRef.current = nextCandles;
+            if (nextCandles.length >= 10) {
+              const computedMainSmc = calculateSMC(nextCandles, smcConfigRef.current);
+              marketSmcRef.current[sym] = computedMainSmc;
+              latestSmcResultRef.current = computedMainSmc;
+            }
+            if (!isHiddenNow) {
+              setCandles(nextCandles);
+            }
+          }
         }
 
         if (isAutoTradingRef.current) {
@@ -9913,6 +10049,7 @@ export default function App() {
           if (data.candles.length >= 10) {
             const computed = calculateSMC(data.candles, smcConfigRef.current);
             marketSmcRef.current[sym] = computed;
+            latestSmcResultRef.current = computed;
             if (markNextCandlesStructuresHistoricalRef.current) {
               (computed.structures || []).forEach((s) => tradedStructureIdsRef.current.add(s.id));
               markNextCandlesStructuresHistoricalRef.current = false;
@@ -9962,6 +10099,7 @@ export default function App() {
   // When symbol changes, re-subscribe to ticks and candles (only when authenticated)
   useEffect(() => {
     if (isLoggedOutRef.current || (!accountRef.current && !sessionAuthRef.current)) return;
+    ticksRef.current = [];
     setTicks([]);
     derivWs.subscribeTicks(params.symbol);
     fetchCandlesForMarket(params.symbol);
@@ -10059,6 +10197,7 @@ export default function App() {
     candlesRef.current = seededCandles;
     setCandles(seededCandles);
     setIsLoadingCandles(seededCandles.length === 0);
+    ticksRef.current = [];
     setTicks([]);
     setParams((prev) => ({
       ...prev,
@@ -10080,6 +10219,8 @@ export default function App() {
   // Toggle Auto-Trading
   const handleToggleAutoTrading = async () => {
     if (!isAutoTrading) {
+      // Activate background keep-alive synchronously inside the user click/tap gesture for mobile & desktop browsers
+      enableBackgroundKeepAlive();
       if (connectionState !== 'authorized' && !sessionAuthRef.current) {
         await handleConnect('DEMO', appId);
       }
@@ -10264,6 +10405,7 @@ export default function App() {
       setAutoTraderStoppedElapsedMs(elapsed);
       autoRecoveryStorage.saveAutoTraderTimer(null, elapsed);
 
+      disableBackgroundKeepAlive();
       setIsAutoTrading(false);
       isAutoTradingRef.current = false;
       autoRecoveryStorage.saveAutoTradingState(false);

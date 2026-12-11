@@ -1,4 +1,5 @@
 import { NetworkSignalState, SignalLevel } from '../types';
+import { bgSetInterval } from './backgroundKeepAlive';
 
 type SignalListener = (state: NetworkSignalState) => void;
 type DisconnectListener = (reason: string) => void;
@@ -7,7 +8,7 @@ class NetworkEngine {
   private listeners: Set<SignalListener> = new Set();
   private disconnectListeners: Set<DisconnectListener> = new Set();
   private isRunning: boolean = false;
-  private intervalId: any = null;
+  private intervalId: (() => void) | null = null;
   private isBeepPulse: boolean = false;
   private simulatedOverride: SignalLevel | null = null;
   private lastTickReceivedTime: number = Date.now();
@@ -65,15 +66,15 @@ class NetworkEngine {
     this.isRunning = true;
     // Initial check right away
     this.runSpeedCheck();
-    // Continuous monitoring every 1.5 seconds
-    this.intervalId = setInterval(() => {
+    // Continuous monitoring every 1.5 seconds (unthrottled in background tabs)
+    this.intervalId = bgSetInterval(() => {
       this.runSpeedCheck();
     }, 1500);
   }
 
   public stop(): void {
     if (this.intervalId) {
-      clearInterval(this.intervalId);
+      this.intervalId();
       this.intervalId = null;
     }
     this.isRunning = false;
