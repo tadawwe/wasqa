@@ -2089,7 +2089,7 @@ export class DerivWebSocketService {
     // If minute expiry, settle at (N * 60 - 1) seconds (e.g. 1m -> 59s, 2m -> 1m 59s, 3m -> 2m 59s)
     const settleDurationSec = params.duration_unit === 'm' ? Math.max(59, expiryMin * 60 - 1) : Math.max(2, params.duration);
 
-    setTimeout(() => {
+    bgSetTimeout(() => {
       const exitSpot = this.simQuotes.get(params.symbol) || this.lastSimQuote;
       let won = false;
       if (params.contract_type === 'CALL') {

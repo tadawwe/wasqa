@@ -45,7 +45,7 @@ const SingleTradeCard: React.FC<{
       : livePrice < entryBarrier
     : false;
 
-  const remaining = typeof trade.settleTimeRemaining === 'number'
+  const remaining = isMultiCard && typeof trade.settleTimeRemaining === 'number'
     ? Math.max(0, trade.settleTimeRemaining)
     : Math.max(0, secondsRemaining);
 
@@ -132,7 +132,7 @@ const SingleTradeCard: React.FC<{
           <div>
             <span className="text-[9px] text-zinc-500 block uppercase">Exit Barrier</span>
             <span className="text-[11px] sm:text-xs text-amber-400 font-bold">
-              {trade.exitBarrier ? String(trade.exitBarrier) : 'Locks @ :59s'}
+              {trade.exitBarrier ? String(trade.exitBarrier) : (expiryMin > 1 ? `Locks @ ${expiryMin - 1}m 59s` : 'Locks @ :59s')}
             </span>
           </div>
         </div>

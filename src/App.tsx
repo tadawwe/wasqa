@@ -72,6 +72,20 @@ export function formatSpotPrice(quote: number | string | undefined, symbol?: str
   return num.toFixed(Math.max(inferred, nativeDec));
 }
 
+export function formatCandleSecondLabel(totalSec: number): string {
+  const s = Math.max(0, Math.floor(totalSec));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) {
+    const mins = Math.floor(s / 60);
+    const rem = s % 60;
+    return `${mins}m ${String(rem).padStart(2, '0')}s`;
+  }
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  return `${hrs}h ${String(mins).padStart(2, '0')}m ${String(rem).padStart(2, '0')}s`;
+}
+
 /**
  * Calculates the total consecutive unrecovered losses in the current loss cycle
  * for REAL ACCOUNT TRADES ONLY.
@@ -809,10 +823,12 @@ export default function App() {
   const lastExecutedCandleEpochRef = useRef<number>(
     (() => {
       const now = Date.now();
+      const gran = Math.max(60, candleGranularity || 60);
       const checkTrade = (t?: TradeRecord | null) => {
-        if (t && t.purchaseTime && (now - t.purchaseTime) < 65000 && t.status === 'open') {
+        const windowMs = Math.max(65000, gran * 1000 + 5000);
+        if (t && t.purchaseTime && (now - t.purchaseTime) < windowMs && t.status === 'open') {
           const curSec = Math.floor(now / 1000);
-          return curSec - (curSec % 60);
+          return curSec - (curSec % gran);
         }
         return 0;
       };
@@ -1003,11 +1019,13 @@ export default function App() {
     (() => {
       const epochs: Record<string, number> = {};
       const now = Date.now();
+      const gran = Math.max(60, candleGranularity || 60);
+      const windowMs = Math.max(65000, gran * 1000 + 5000);
       const curSec = Math.floor(now / 1000);
-      const curCandle = curSec - (curSec % 60);
+      const curCandle = curSec - (curSec % gran);
 
       const checkTrade = (t?: TradeRecord | null) => {
-        if (t && t.symbol && t.purchaseTime && (now - t.purchaseTime) < 65000 && t.status === 'open') {
+        if (t && t.symbol && t.purchaseTime && (now - t.purchaseTime) < windowMs && t.status === 'open') {
           epochs[t.symbol] = curCandle;
         }
       };
@@ -2903,15 +2921,16 @@ export default function App() {
           const shouldPauseCase1 = isPauseActiveCase1 && case1PhaseLossCount >= pauseLimitCase1;
           const basePhaseCase1 = savedPreWin ? savedPreWin.currentPhase : (currentPhaseRef.current || 1);
 
+          const granSecCase1 = Math.max(60, candleGranularityRef.current || 60);
           const nowSecCase1 = Math.floor(Date.now() / 1000);
-          const secondInCandleCase1 = nowSecCase1 % 60;
+          const secondInCandleCase1 = nowSecCase1 % granSecCase1;
           const wallCandleEpochCase1 = nowSecCase1 - secondInCandleCase1;
           const lossSymCandlesCase1 = targetSymbol === p.symbol ? candlesRef.current : marketCandlesRef.current[targetSymbol];
           const latestCandleEpochCase1 = lossSymCandlesCase1 && lossSymCandlesCase1.length > 0
             ? lossSymCandlesCase1[lossSymCandlesCase1.length - 1].epoch
             : wallCandleEpochCase1;
           const effectiveSettleEpochCase1 = Math.max(latestCandleEpochCase1, wallCandleEpochCase1);
-          const nextFreshEpochCase1 = secondInCandleCase1 <= 5 ? effectiveSettleEpochCase1 : effectiveSettleEpochCase1 + 60;
+          const nextFreshEpochCase1 = secondInCandleCase1 <= 5 ? effectiveSettleEpochCase1 : effectiveSettleEpochCase1 + granSecCase1;
 
           if (shouldPauseCase1) {
             const nextPhaseCase1 = basePhaseCase1 + 1;
@@ -3097,12 +3116,13 @@ export default function App() {
           if (hookEngaged || switchEngaged || shiftEngagedCase1 || isHookActive || isSwitchActive || isShiftActiveCase1) {
             pendingStructureBreakRef.current = null;
             marketPendingBreaksRef.current = {};
+            const granSecCase1V = Math.max(60, candleGranularityRef.current || 60);
             const nowSec = Math.floor(Date.now() / 1000);
-            const secondInCandle = nowSec % 60;
+            const secondInCandle = nowSec % granSecCase1V;
             const settleCandleEpoch = nowSec - secondInCandle;
             if (selectedStrategyRef.current.id !== 'continuous_trade') {
               lastExecutedCandleEpochRef.current = settleCandleEpoch;
-              minNextSignalCandleEpochRef.current = settleCandleEpoch + 60;
+              minNextSignalCandleEpochRef.current = settleCandleEpoch + granSecCase1V;
             } else {
               minNextSignalCandleEpochRef.current = 0;
             }
@@ -3973,12 +3993,13 @@ export default function App() {
 
           pendingStructureBreakRef.current = null;
           marketPendingBreaksRef.current = {};
+          const granSecVW = Math.max(60, candleGranularityRef.current || 60);
           const nowSec = Math.floor(Date.now() / 1000);
-          const secondInCandle = nowSec % 60;
+          const secondInCandle = nowSec % granSecVW;
           const settleCandleEpoch = nowSec - secondInCandle;
           if (selectedStrategyRef.current.id !== 'continuous_trade') {
             lastExecutedCandleEpochRef.current = settleCandleEpoch;
-            minNextSignalCandleEpochRef.current = settleCandleEpoch + 60;
+            minNextSignalCandleEpochRef.current = settleCandleEpoch + granSecVW;
           } else {
             minNextSignalCandleEpochRef.current = 0;
           }
@@ -3991,15 +4012,16 @@ export default function App() {
           const shouldPauseV = isPauseActiveV && nextPhaseLossV >= pauseLimitV;
 
           const tradeSymbolV = finishedTrade.symbol || p.symbol;
+          const granSecV = Math.max(60, candleGranularityRef.current || 60);
           const nowSec = Math.floor(Date.now() / 1000);
-          const secondInCandle = nowSec % 60;
+          const secondInCandle = nowSec % granSecV;
           const wallCandleEpoch = nowSec - secondInCandle;
           const lossSymCandlesV = tradeSymbolV === p.symbol ? candlesRef.current : marketCandlesRef.current[tradeSymbolV];
           const latestCandleEpochV = lossSymCandlesV && lossSymCandlesV.length > 0
             ? lossSymCandlesV[lossSymCandlesV.length - 1].epoch
             : wallCandleEpoch;
           const effectiveSettleEpoch = Math.max(latestCandleEpochV, wallCandleEpoch);
-          const nextFreshEpoch = secondInCandle <= 5 ? effectiveSettleEpoch : effectiveSettleEpoch + 60;
+          const nextFreshEpoch = secondInCandle <= 5 ? effectiveSettleEpoch : effectiveSettleEpoch + granSecV;
 
           if (shouldPauseV) {
             const nextPhaseV = (currentPhaseRef.current || 1) + 1;
@@ -4088,8 +4110,8 @@ export default function App() {
           pendingStructureBreakRef.current = null;
           marketPendingBreaksRef.current = {};
           if (selectedStrategyRef.current.id !== 'continuous_trade') {
-            lastExecutedCandleEpochRef.current = secondInCandle > 5 ? effectiveSettleEpoch : effectiveSettleEpoch - 60;
-            marketLastExecutedCandleEpochRef.current[tradeSymbolV] = secondInCandle > 5 ? effectiveSettleEpoch : effectiveSettleEpoch - 60;
+            lastExecutedCandleEpochRef.current = secondInCandle > 5 ? effectiveSettleEpoch : effectiveSettleEpoch - granSecV;
+            marketLastExecutedCandleEpochRef.current[tradeSymbolV] = secondInCandle > 5 ? effectiveSettleEpoch : effectiveSettleEpoch - granSecV;
             if (shouldPauseV) {
               minNextSignalCandleEpochRef.current = nextFreshEpoch;
               marketMinNextSignalCandleEpochRef.current[tradeSymbolV] = nextFreshEpoch;
@@ -4109,8 +4131,8 @@ export default function App() {
             } else {
               minNextSignalCandleEpochRef.current = 0;
               marketMinNextSignalCandleEpochRef.current[tradeSymbolV] = 0;
-              if ((secondInCandle >= 58 || secondInCandle <= 3) && isShiftActiveAtTrade && !isSwitchActiveAtTrade && !isHookActiveAtTrade && isAutoTradingRef.current && !isPausedAwaitingSignalRef.current) {
-                // Immediately execute next Virtual Shift trade at 59s if Post-Martingale did NOT pause!
+              if ((secondInCandle >= (granSecV - 2) || secondInCandle <= 3) && isShiftActiveAtTrade && !isSwitchActiveAtTrade && !isHookActiveAtTrade && isAutoTradingRef.current && !isPausedAwaitingSignalRef.current) {
+                // Immediately execute next Virtual Shift trade at candle close trigger if Post-Martingale did NOT pause!
                 const tradeDirV = (finishedTrade.contractType === 'PUT' ? 'PUT' : 'CALL') as 'CALL' | 'PUT';
                 pending59sReentryMarketsRef.current.add(tradeSymbolV);
                 bgSetTimeout(() => {
@@ -4121,8 +4143,9 @@ export default function App() {
                   marketPendingBreaksRef.current[tradeSymbolV] = null;
                   if (tradeSymbolV === paramsRef.current.symbol) pendingStructureBreakRef.current = null;
                   const curSec = Math.floor(Date.now() / 1000);
-                  const curRem = curSec % 60;
-                  const wallEpoch = curRem <= 3 ? (curSec - curRem - 60) : (curSec - curRem);
+                  const curGran = Math.max(60, candleGranularityRef.current || 60);
+                  const curRem = curSec % curGran;
+                  const wallEpoch = curRem <= 3 ? (curSec - curRem - curGran) : (curSec - curRem);
                   lastExecutedCandleEpochRef.current = wallEpoch;
                   marketLastExecutedCandleEpochRef.current[tradeSymbolV] = wallEpoch;
                   const smcNow = tradeSymbolV === paramsRef.current.symbol ? latestSmcResultRef.current : marketSmcRef.current[tradeSymbolV];
@@ -4132,7 +4155,7 @@ export default function App() {
                   const mDefV = VOLATILITY_MARKETS.find((m) => m.symbol === tradeSymbolV);
                   const targetDef = mDefV || { name: finishedTrade.symbolName || tradeSymbolV, shortName: tradeSymbolV };
                   setBotStatusMessage(
-                    `[${targetDef.shortName} Virtual Shift 59s Re-Entry]: Virtual loss settled → Opening next virtual trade immediately (${chosenType} @ $${nextStakeNow.toFixed(2)})...`
+                    `[${targetDef.shortName} Virtual Shift ${formatCandleSecondLabel(curGran - 1)} Re-Entry]: Virtual loss settled → Opening next virtual trade immediately (${chosenType} @ $${nextStakeNow.toFixed(2)})...`
                   );
                   executeTradeRef.current(chosenType, nextStakeNow, undefined, tradeSymbolV, targetDef.name);
                 }, 0);
@@ -4545,13 +4568,14 @@ export default function App() {
 
           marketPendingBreaksRef.current[winSymbol] = null;
           if (winSymbol === paramsRef.current.symbol) pendingStructureBreakRef.current = null;
+          const granSecWinInd = Math.max(60, candleGranularityRef.current || 60);
           const nowSec = Math.floor(Date.now() / 1000);
-          const secondInCandle = nowSec % 60;
+          const secondInCandle = nowSec % granSecWinInd;
           const winSymCandles = winSymbol === p.symbol ? candlesRef.current : marketCandlesRef.current[winSymbol];
           const settleCandleEpoch = winSymCandles && winSymCandles.length > 0
             ? winSymCandles[winSymCandles.length - 1].epoch
             : (nowSec - secondInCandle);
-          const nextFreshEpoch = secondInCandle <= 5 ? settleCandleEpoch : settleCandleEpoch + 60;
+          const nextFreshEpoch = secondInCandle <= 5 ? settleCandleEpoch : settleCandleEpoch + granSecWinInd;
           if (secondInCandle > 5) {
             marketLastExecutedCandleEpochRef.current[winSymbol] = settleCandleEpoch;
           }
@@ -4674,14 +4698,15 @@ export default function App() {
       }
 
       // When a trade is a win, wait for next valid signal (BOS or CHoCH) on a subsequent candle
+      const granSecWin = Math.max(60, candleGranularityRef.current || 60);
       const nowSec = Math.floor(Date.now() / 1000);
-      const secondInCandle = nowSec % 60;
+      const secondInCandle = nowSec % granSecWin;
       const winSym = finishedTrade.symbol || p.symbol;
       const winSymCandles = winSym === p.symbol ? candlesRef.current : marketCandlesRef.current[winSym];
       const settleCandleEpoch = winSymCandles && winSymCandles.length > 0
         ? winSymCandles[winSymCandles.length - 1].epoch
         : (nowSec - secondInCandle);
-      const nextFreshEpoch = secondInCandle <= 5 ? settleCandleEpoch : settleCandleEpoch + 60;
+      const nextFreshEpoch = secondInCandle <= 5 ? settleCandleEpoch : settleCandleEpoch + granSecWin;
       if (selectedStrategyRef.current.id !== 'continuous_trade') {
         if (secondInCandle > 5) {
           lastExecutedCandleEpochRef.current = settleCandleEpoch;
@@ -4925,15 +4950,17 @@ export default function App() {
           let isPausedForMarket = false;
           let storedCycleCount = nextCycleLossCount;
 
+          const granSecInd = Math.max(60, candleGranularityRef.current || 60);
+          const triggerLabelInd = formatCandleSecondLabel(granSecInd - 1);
           const nowSec = Math.floor(Date.now() / 1000);
-          const secondInCandle = nowSec % 60;
+          const secondInCandle = nowSec % granSecInd;
           const wallCandleEpoch = nowSec - secondInCandle;
           const lossSymCandles = tradeSymbol === p.symbol ? candlesRef.current : marketCandlesRef.current[tradeSymbol];
           const latestCandleEpoch = lossSymCandles && lossSymCandles.length > 0
             ? lossSymCandles[lossSymCandles.length - 1].epoch
             : wallCandleEpoch;
           const effectiveSettleEpoch = Math.max(latestCandleEpoch, wallCandleEpoch);
-          const nextFreshEpoch = secondInCandle <= 5 ? effectiveSettleEpoch : effectiveSettleEpoch + 60;
+          const nextFreshEpoch = secondInCandle <= 5 ? effectiveSettleEpoch : effectiveSettleEpoch + granSecInd;
 
           const lockedInfo = {
             symbol: tradeSymbol,
@@ -4955,7 +4982,7 @@ export default function App() {
             isPausedAwaitingSignalRef.current = true;
             if (selectedStrategyRef.current.id !== 'continuous_trade') {
               marketLastExecutedCandleEpochRef.current[tradeSymbol] =
-                secondInCandle > 5 ? effectiveSettleEpoch : effectiveSettleEpoch - 60;
+                secondInCandle > 5 ? effectiveSettleEpoch : effectiveSettleEpoch - granSecInd;
             }
             marketMinNextSignalCandleEpochRef.current[tradeSymbol] = nextFreshEpoch;
             marketPendingBreaksRef.current[tradeSymbol] = null;
@@ -5047,14 +5074,14 @@ export default function App() {
             );
           } else {
             setBotStatusMessage(
-              `${vCountIndivTag}[${mDef?.shortName || tradeSymbol} Loss #${nextCycleLossCount}/${pauseLimit}]: Trade #${contractId} lost at 59s (-$${lossStake.toFixed(2)}${finishedTrade.isVirtualTrade ? ' [Simulated]' : ''}). ${virtualCountSwitchedToReal ? `Switched to REAL ACCOUNT! Opening next trade immediately at 59s on ${mDef?.shortName || tradeSymbol} at DEFAULT BASE STAKE ($${p.stake.toFixed(2)})` : isVirtualTrade ? `Opening next virtual trade immediately at 59s ($${(p.stake ?? 0.35).toFixed(2)})` : `Opening Martingale Step ${nextStep} immediately at 59s on ${mDef?.shortName || tradeSymbol} ($${nextRecoveryStake.toFixed(2)} stake | -$${newAccumulatedLoss.toFixed(2)} total loss)`}...`
+              `${vCountIndivTag}[${mDef?.shortName || tradeSymbol} Loss #${nextCycleLossCount}/${pauseLimit}]: Trade #${contractId} lost (-$${lossStake.toFixed(2)}${finishedTrade.isVirtualTrade ? ' [Simulated]' : ''}). ${virtualCountSwitchedToReal ? `Switched to REAL ACCOUNT! Next trade on ${mDef?.shortName || tradeSymbol} at DEFAULT BASE STAKE ($${p.stake.toFixed(2)}) (${triggerLabelInd})` : isVirtualTrade ? `Next virtual trade at ${triggerLabelInd} ($${(p.stake ?? 0.35).toFixed(2)})` : `Next Martingale Step ${nextStep} on ${mDef?.shortName || tradeSymbol} ($${nextRecoveryStake.toFixed(2)} stake | -$${newAccumulatedLoss.toFixed(2)} total loss)`}...`
             );
           }
 
           const stoppedIndivByTpSl = !isVirtualRecord(resolvedFinishedTrade) ? checkTakeProfitAndStopLoss(resolvedSnapshot) : false;
           if (!stoppedIndivByTpSl && !isPausedForMarket && isAutoTradingRef.current && selectedStrategyRef.current.id === 'smc_structure_confluence' && !updatedMState.isPausedAwaitingSignal) {
             const reentryDir = (finishedTrade.contractType === 'PUT' ? 'PUT' : 'CALL') as 'CALL' | 'PUT';
-            if (secondInCandle >= 58 || secondInCandle <= 3) {
+            if (secondInCandle >= (granSecInd - 2) || secondInCandle <= 3) {
               pending59sReentryMarketsRef.current.add(tradeSymbol);
               bgSetTimeout(() => {
                 pending59sReentryMarketsRef.current.delete(tradeSymbol);
@@ -5064,8 +5091,9 @@ export default function App() {
                 marketPendingBreaksRef.current[tradeSymbol] = null;
                 if (tradeSymbol === paramsRef.current.symbol) pendingStructureBreakRef.current = null;
                 const curSec = Math.floor(Date.now() / 1000);
-                const curRem = curSec % 60;
-                const wallEpoch = curRem <= 3 ? (curSec - curRem - 60) : (curSec - curRem);
+                const curGran = Math.max(60, candleGranularityRef.current || 60);
+                const curRem = curSec % curGran;
+                const wallEpoch = curRem <= 3 ? (curSec - curRem - curGran) : (curSec - curRem);
                 marketLastExecutedCandleEpochRef.current[tradeSymbol] = wallEpoch;
                 const smcNow = tradeSymbol === paramsRef.current.symbol ? latestSmcResultRef.current : marketSmcRef.current[tradeSymbol];
                 const trendDir = smcNow?.currentTrend === 'BEARISH' ? 'PUT' : (smcNow?.currentTrend === 'BULLISH' ? 'CALL' : null);
@@ -5073,7 +5101,7 @@ export default function App() {
                 const nextStakeNow = calculateCurrentStake(undefined, undefined, tradeSymbol);
                 const targetDef = VOLATILITY_MARKETS.find((m) => m.symbol === tradeSymbol) || { name: tradeSymbol, shortName: tradeSymbol };
                 setBotStatusMessage(
-                  `[${targetDef.shortName} 59s Re-Entry]: Loss settled at 59s → Opening next Martingale trade immediately (${chosenType} @ $${nextStakeNow.toFixed(2)})...`
+                  `[${targetDef.shortName} ${formatCandleSecondLabel(curGran - 1)} Re-Entry]: Loss settled → Opening next Martingale trade immediately (${chosenType} @ $${nextStakeNow.toFixed(2)})...`
                 );
                 executeTradeRef.current(chosenType, nextStakeNow, undefined, tradeSymbol, targetDef.name);
               }, 0);
@@ -5415,18 +5443,19 @@ export default function App() {
             recoveryLockedMarketRef.current = null;
           }
 
+          const granSecHS = Math.max(60, candleGranularityRef.current || 60);
           const nowSec = Math.floor(Date.now() / 1000);
-          const secondInCandle = nowSec % 60;
+          const secondInCandle = nowSec % granSecHS;
           const wallCandleEpoch = nowSec - secondInCandle;
           const lossSymCandlesHS = tradeSymbol === p.symbol ? candlesRef.current : marketCandlesRef.current[tradeSymbol];
           const latestCandleEpochHS = lossSymCandlesHS && lossSymCandlesHS.length > 0
             ? lossSymCandlesHS[lossSymCandlesHS.length - 1].epoch
             : wallCandleEpoch;
           const effectiveSettleEpochHS = Math.max(latestCandleEpochHS, wallCandleEpoch);
-          const nextFreshEpochHS = secondInCandle <= 5 ? effectiveSettleEpochHS : effectiveSettleEpochHS + 60;
+          const nextFreshEpochHS = secondInCandle <= 5 ? effectiveSettleEpochHS : effectiveSettleEpochHS + granSecHS;
           if (selectedStrategyRef.current.id !== 'continuous_trade') {
-            lastExecutedCandleEpochRef.current = secondInCandle > 5 ? effectiveSettleEpochHS : effectiveSettleEpochHS - 60;
-            marketLastExecutedCandleEpochRef.current[tradeSymbol] = secondInCandle > 5 ? effectiveSettleEpochHS : effectiveSettleEpochHS - 60;
+            lastExecutedCandleEpochRef.current = secondInCandle > 5 ? effectiveSettleEpochHS : effectiveSettleEpochHS - granSecHS;
+            marketLastExecutedCandleEpochRef.current[tradeSymbol] = secondInCandle > 5 ? effectiveSettleEpochHS : effectiveSettleEpochHS - granSecHS;
             minNextSignalCandleEpochRef.current = nextFreshEpochHS;
             marketMinNextSignalCandleEpochRef.current[tradeSymbol] = nextFreshEpochHS;
           } else {
@@ -5544,19 +5573,20 @@ export default function App() {
           const tradeDirInInter = (finishedTrade.contractType === 'PUT' ? 'PUT' : 'CALL') as 'CALL' | 'PUT';
           lastTradeDirectionRef.current = tradeDirInInter;
 
+          const granSecInInter = Math.max(60, candleGranularityRef.current || 60);
           const nowSecInInter = Math.floor(Date.now() / 1000);
-          const secondInCandleInInter = nowSecInInter % 60;
+          const secondInCandleInInter = nowSecInInter % granSecInInter;
           const wallCandleEpochInInter = nowSecInInter - secondInCandleInInter;
           const lossSymCandlesInInter = tradeSymbolInInter === p.symbol ? candlesRef.current : marketCandlesRef.current[tradeSymbolInInter];
           const latestCandleEpochInInter = lossSymCandlesInInter && lossSymCandlesInInter.length > 0
             ? lossSymCandlesInInter[lossSymCandlesInInter.length - 1].epoch
             : wallCandleEpochInInter;
           const effectiveSettleEpochInInter = Math.max(latestCandleEpochInInter, wallCandleEpochInInter);
-          const nextFreshEpochInInter = secondInCandleInInter <= 5 ? effectiveSettleEpochInInter : effectiveSettleEpochInInter + 60;
+          const nextFreshEpochInInter = secondInCandleInInter <= 5 ? effectiveSettleEpochInInter : effectiveSettleEpochInInter + granSecInInter;
 
           if (isPauseActiveInInter && nextPhaseLossCountInInter >= pauseLimitInInter) {
             if (selectedStrategyRef.current.id !== 'continuous_trade') {
-              const executedEpochMark = secondInCandleInInter > 5 ? effectiveSettleEpochInInter : effectiveSettleEpochInInter - 60;
+              const executedEpochMark = secondInCandleInInter > 5 ? effectiveSettleEpochInInter : effectiveSettleEpochInInter - granSecInInter;
               lastExecutedCandleEpochRef.current = executedEpochMark;
               marketLastExecutedCandleEpochRef.current[tradeSymbolInInter] = executedEpochMark;
             }
@@ -5706,8 +5736,8 @@ export default function App() {
           if (!stoppedInInterByTpSl && isAutoTradingRef.current && selectedStrategyRef.current.id === 'smc_structure_confluence' && !isPausedAwaitingSignalRef.current) {
             const reentrySym = finishedTrade.symbol || p.symbol;
             const reentryDir = tradeDirInInter;
-            const curSecInCandleInter = Math.floor(Date.now() / 1000) % 60;
-            if (curSecInCandleInter >= 58 || curSecInCandleInter <= 3) {
+            const curSecInCandleInter = Math.floor(Date.now() / 1000) % granSecInInter;
+            if (curSecInCandleInter >= (granSecInInter - 2) || curSecInCandleInter <= 3) {
               pending59sReentryMarketsRef.current.add(reentrySym);
               bgSetTimeout(() => {
                 pending59sReentryMarketsRef.current.delete(reentrySym);
@@ -5717,8 +5747,9 @@ export default function App() {
                 marketPendingBreaksRef.current[reentrySym] = null;
                 if (reentrySym === paramsRef.current.symbol) pendingStructureBreakRef.current = null;
                 const curSec = Math.floor(Date.now() / 1000);
-                const curRem = curSec % 60;
-                const wallEpoch = curRem <= 3 ? (curSec - curRem - 60) : (curSec - curRem);
+                const curGran = Math.max(60, candleGranularityRef.current || 60);
+                const curRem = curSec % curGran;
+                const wallEpoch = curRem <= 3 ? (curSec - curRem - curGran) : (curSec - curRem);
                 lastExecutedCandleEpochRef.current = wallEpoch;
                 marketLastExecutedCandleEpochRef.current[reentrySym] = wallEpoch;
                 const smcNow = reentrySym === paramsRef.current.symbol ? latestSmcResultRef.current : marketSmcRef.current[reentrySym];
@@ -5727,7 +5758,7 @@ export default function App() {
                 const nextStakeNow = calculateCurrentStake();
                 const targetDef = VOLATILITY_MARKETS.find((m) => m.symbol === reentrySym) || { name: reentrySym, shortName: reentrySym };
                 setBotStatusMessage(
-                  `[${targetDef.shortName} 59s Re-Entry]: Loss settled at 59s → Opening Mode ${currentModeRef.current} trade immediately (${chosenType} @ $${nextStakeNow.toFixed(2)})...`
+                  `[${targetDef.shortName} ${formatCandleSecondLabel(curGran - 1)} Re-Entry]: Loss settled → Opening Mode ${currentModeRef.current} trade immediately (${chosenType} @ $${nextStakeNow.toFixed(2)})...`
                 );
                 executeTradeRef.current(chosenType, nextStakeNow, undefined, reentrySym, targetDef.name);
               }, 0);
@@ -5872,20 +5903,22 @@ export default function App() {
         };
         const threshold = Math.max(1, p.virtualCountThreshold ?? 3);
 
+        const granSecStd = Math.max(60, candleGranularityRef.current || 60);
+        const triggerLabelStd = formatCandleSecondLabel(granSecStd - 1);
         const nowSec = Math.floor(Date.now() / 1000);
-        const secondInCandle = nowSec % 60;
+        const secondInCandle = nowSec % granSecStd;
         const wallCandleEpoch = nowSec - secondInCandle;
         const lossSymCandles = tradeSymbol === p.symbol ? candlesRef.current : marketCandlesRef.current[tradeSymbol];
         const latestCandleEpoch = lossSymCandles && lossSymCandles.length > 0
           ? lossSymCandles[lossSymCandles.length - 1].epoch
           : wallCandleEpoch;
         const effectiveSettleEpoch = Math.max(latestCandleEpoch, wallCandleEpoch);
-        const nextFreshEpoch = secondInCandle <= 5 ? effectiveSettleEpoch : effectiveSettleEpoch + 60;
+        const nextFreshEpoch = secondInCandle <= 5 ? effectiveSettleEpoch : effectiveSettleEpoch + granSecStd;
 
         if (isPauseActive && nextPhaseLossCount >= pauseLimit) {
           // Reached the Post-Martingale pause limit (e.g. 1/1 or 2/2 losses) across virtual or real trades!
           if (selectedStrategyRef.current.id !== 'continuous_trade') {
-            const executedEpochMark = secondInCandle > 5 ? effectiveSettleEpoch : effectiveSettleEpoch - 60;
+            const executedEpochMark = secondInCandle > 5 ? effectiveSettleEpoch : effectiveSettleEpoch - granSecStd;
             lastExecutedCandleEpochRef.current = executedEpochMark;
             marketLastExecutedCandleEpochRef.current[tradeSymbol] = executedEpochMark;
           }
@@ -6082,12 +6115,12 @@ export default function App() {
             : '';
 
           setBotStatusMessage(
-            `${vCountTag}[Attempt ${nextPhaseLossCount}/${pauseLimit} Lost]${switchInfo}: Trade #${finishedTrade.contractId} on ${lockedInfo.symbolName} LOST at 59s (-$${lossStake.toFixed(2)}${finishedTrade.isVirtualTrade ? ' [Simulated]' : ''}). ${virtualShiftTriggeredNow ? `Shifted to VIRTUAL! Opening next trade in Virtual at base stake ($${(p.stake ?? 0.35).toFixed(2)}) until 1 Virtual Win (Martingale Step ${nextStep} armed)` : modeShiftVirtualSwitchedToReal ? `Switched to REAL ACCOUNT! Opening Mode ${currentModeRef.current} trade immediately at 59s on ${lockedInfo.symbolName} at armed stake ($${armedModeNextStake.toFixed(2)})` : virtualCountSwitchedToReal ? `Switched to REAL ACCOUNT! Opening next trade immediately at 59s on ${lockedInfo.symbolName} starting with DEFAULT BASE STAKE ($${(p.stake ?? 0.35).toFixed(2)})` : isVirtual ? `Opening next virtual trade immediately at 59s ($${nextStakeToExecute.toFixed(2)})` : `Opening Martingale Step ${nextStep} immediately at 59s ($${nextStakeToExecute.toFixed(2)} stake | ${recoveryModeText})`}...`
+            `${vCountTag}[Attempt ${nextPhaseLossCount}/${pauseLimit} Lost]${switchInfo}: Trade #${finishedTrade.contractId} on ${lockedInfo.symbolName} LOST (-$${lossStake.toFixed(2)}${finishedTrade.isVirtualTrade ? ' [Simulated]' : ''}). ${virtualShiftTriggeredNow ? `Shifted to VIRTUAL! Opening next trade in Virtual at base stake ($${(p.stake ?? 0.35).toFixed(2)}) until 1 Virtual Win (Martingale Step ${nextStep} armed)` : modeShiftVirtualSwitchedToReal ? `Switched to REAL ACCOUNT! Next Mode ${currentModeRef.current} trade on ${lockedInfo.symbolName} at armed stake ($${armedModeNextStake.toFixed(2)}) (${triggerLabelStd})` : virtualCountSwitchedToReal ? `Switched to REAL ACCOUNT! Next trade on ${lockedInfo.symbolName} at DEFAULT BASE STAKE ($${(p.stake ?? 0.35).toFixed(2)}) (${triggerLabelStd})` : isVirtual ? `Next virtual trade at ${triggerLabelStd} ($${nextStakeToExecute.toFixed(2)})` : `Next Martingale Step ${nextStep} at ${triggerLabelStd} ($${nextStakeToExecute.toFixed(2)} stake | ${recoveryModeText})`}...`
           );
 
           const stoppedStdByTpSl = !isVirtualRecord(resolvedFinishedTrade) ? checkTakeProfitAndStopLoss(resolvedSnapshot) : false;
           if (!stoppedStdByTpSl && isAutoTradingRef.current && selectedStrategyRef.current.id === 'smc_structure_confluence' && !isPausedAwaitingSignalRef.current) {
-            if (secondInCandle >= 58 || secondInCandle <= 3) {
+            if (secondInCandle >= (granSecStd - 2) || secondInCandle <= 3) {
               pending59sReentryMarketsRef.current.add(tradeSymbol);
               bgSetTimeout(() => {
                 pending59sReentryMarketsRef.current.delete(tradeSymbol);
@@ -6097,8 +6130,9 @@ export default function App() {
                 marketPendingBreaksRef.current[tradeSymbol] = null;
                 if (tradeSymbol === paramsRef.current.symbol) pendingStructureBreakRef.current = null;
                 const curSec = Math.floor(Date.now() / 1000);
-                const curRem = curSec % 60;
-                const wallEpoch = curRem <= 3 ? (curSec - curRem - 60) : (curSec - curRem);
+                const curGran = Math.max(60, candleGranularityRef.current || 60);
+                const curRem = curSec % curGran;
+                const wallEpoch = curRem <= 3 ? (curSec - curRem - curGran) : (curSec - curRem);
                 lastExecutedCandleEpochRef.current = wallEpoch;
                 marketLastExecutedCandleEpochRef.current[tradeSymbol] = wallEpoch;
                 const smcNow = tradeSymbol === paramsRef.current.symbol ? latestSmcResultRef.current : marketSmcRef.current[tradeSymbol];
@@ -6107,7 +6141,7 @@ export default function App() {
                 const nextStakeNow = calculateCurrentStake();
                 const targetDef = VOLATILITY_MARKETS.find((m) => m.symbol === tradeSymbol) || { name: lockedInfo.symbolName, shortName: tradeSymbol };
                 setBotStatusMessage(
-                  `[${targetDef.shortName} 59s Re-Entry]: Loss settled at 59s → Opening next Martingale trade immediately (${chosenType} @ $${nextStakeNow.toFixed(2)})...`
+                  `[${targetDef.shortName} ${formatCandleSecondLabel(curGran - 1)} Re-Entry]: Loss settled → Opening next Martingale trade immediately (${chosenType} @ $${nextStakeNow.toFixed(2)})...`
                 );
                 executeTradeRef.current(chosenType, nextStakeNow, undefined, tradeSymbol, targetDef.name);
               }, 0);
@@ -6541,10 +6575,14 @@ export default function App() {
 
       if (!isIndiv && (getRunningTradesCount() > 0 || isExecutingTradeRef.current || isTradePendingRef.current)) return;
 
+      const granSec = Math.max(60, candleGranularityRef.current || 60);
+      const triggerSec = granSec - 1;
+      const triggerLabel = formatCandleSecondLabel(triggerSec);
+      const candleTotalLabel = granSec === 60 ? '60s' : formatCandleSecondLabel(granSec);
       const nowSec = Math.floor(Date.now() / 1000);
-      const secondInCandle = nowSec % 60;
+      const secondInCandle = nowSec % granSec;
       const rawWallCandleEpoch = nowSec - secondInCandle;
-      const prevCandleEpoch = rawWallCandleEpoch - 60;
+      const prevCandleEpoch = rawWallCandleEpoch - granSec;
       const primaryLatestCandleEpoch =
         candlesRef.current.length > 0 ? candlesRef.current[candlesRef.current.length - 1].epoch : rawWallCandleEpoch;
 
@@ -6593,7 +6631,7 @@ export default function App() {
           )
         : new Set<string>();
 
-      // Brief 3-second catch-up window after :59s so a momentary OS sleep when minimized never drops an armed SMC breakout or recovery step
+      // Brief 3-second catch-up window after candle close trigger so a momentary OS sleep when minimized never drops an armed SMC breakout or recovery step
       const isGraceCatchUpWindow =
         secondInCandle <= 3 &&
         autoTraderStartCandleEpochRef.current > 0 &&
@@ -6620,22 +6658,23 @@ export default function App() {
         );
       const wallCandleEpoch = hasMissed59sSmcAction ? prevCandleEpoch : rawWallCandleEpoch;
 
-      // Prevent arming or executing if we already executed a trade on this 59s candle in global mode
+      // Prevent arming or executing if we already executed a trade on this candle in global mode
       if (!isIndiv && lastExecutedCandleEpochRef.current === wallCandleEpoch) {
         return;
       }
 
-      // STRICT 59-SECOND EXECUTION GATE:
-      // During 00s..58s, ONLY scan & arm forming BOS/CHoCH breakouts (never execute before 59s, except 0..3s catch-up if :59s was delayed while minimized).
-      if (secondInCandle < 59 && !hasMissed59sSmcAction) {
-        const secTo59 = 59 - secondInCandle;
+      // STRICT CANDLE-CLOSE EXECUTION GATE (e.g. 59s on 1m chart, 4m 59s on 5m chart):
+      // During 00s..(granSec - 2), ONLY scan & arm forming BOS/CHoCH breakouts (never execute before candle close trigger, except 0..3s catch-up if delayed while minimized).
+      if (secondInCandle < triggerSec && !hasMissed59sSmcAction) {
+        const secToTrigger = Math.max(0, triggerSec - secondInCandle);
+        const waitLabel = formatCandleSecondLabel(secToTrigger);
 
         if (isLockedInPostMartingale && activeLockedMarket && !isTradeRunningOnSymbol(activeLockedMarket.symbol)) {
           const lockedDef = VOLATILITY_MARKETS.find((m) => m.symbol === activeLockedMarket.symbol) || {
             shortName: activeLockedMarket.symbol,
           };
           setBotStatusMessage(
-            `[${lockedDef.shortName} Recovery Queued]: Next Post-Martingale attempt waiting for Candle 59s (in ${secTo59}s)...`
+            `[${lockedDef.shortName} Recovery Queued]: Next Post-Martingale attempt waiting for Candle ${triggerLabel} (in ${waitLabel})...`
           );
           return;
         }
@@ -6649,7 +6688,7 @@ export default function App() {
             const minSig = isIndiv
               ? (marketMinNextSignalCandleEpochRef.current[sym] || autoTraderStartCandleEpochRef.current || 0)
               : (minNextSignalCandleEpochRef.current || 0);
-            if ((minSig > 0 && existingPending.candleEpoch < minSig) || (wallCandleEpoch - existingPending.candleEpoch > 60)) {
+            if ((minSig > 0 && existingPending.candleEpoch < minSig) || (wallCandleEpoch - existingPending.candleEpoch > granSec)) {
               marketPendingBreaksRef.current[sym] = null;
               if (sym === paramsRef.current.symbol) pendingStructureBreakRef.current = null;
             } else {
@@ -6685,7 +6724,6 @@ export default function App() {
               ? ticksRef.current[ticksRef.current.length - 1].quote
               : (marketTicksRef.current[sym]?.quote ?? latestCandle.close);
 
-          const granSec = candleGranularityRef.current || 60;
           const minSignalEpoch = isIndiv
             ? Math.max(autoTraderStartCandleEpochRef.current, marketMinNextSignalCandleEpochRef.current[sym] || 0)
             : Math.max(autoTraderStartCandleEpochRef.current, minNextSignalCandleEpochRef.current);
@@ -6786,7 +6824,7 @@ export default function App() {
               pendingStructureBreakRef.current = pendingObj;
             }
             setBotStatusMessage(
-              `[${mDef.shortName} ${secondInCandle}s/60s]: ${formingBreak.type} (${formingBreak.direction.toUpperCase()} @ ${formingBreak.level.toFixed(2)}) detected. Waiting for Candle 59s (in ${secTo59}s)...`
+              `[${mDef.shortName} ${formatCandleSecondLabel(secondInCandle)}/${candleTotalLabel}]: ${formingBreak.type} (${formingBreak.direction.toUpperCase()} @ ${formingBreak.level.toFixed(2)}) detected. Waiting for Candle ${triggerLabel} (in ${waitLabel})...`
             );
           }
         }
@@ -6832,7 +6870,7 @@ export default function App() {
           );
 
           setBotStatusMessage(
-            `[${mDef.shortName} 59s Entry]: Post-Martingale attempt ${attemptNum}/${maxAttempts} executing at 59s (1-min ${chosenType} @ $${currentStake.toFixed(2)}${isVirtual ? ' [Virtual Flat Stake]' : ''}). Settles at 59s...`
+            `[${mDef.shortName} ${triggerLabel} Entry]: Post-Martingale attempt ${attemptNum}/${maxAttempts} executing at ${triggerLabel} (${Math.max(1, Math.round(paramsRef.current.duration || 1))}-min ${chosenType} @ $${currentStake.toFixed(2)}${isVirtual ? ' [Virtual Flat Stake]' : ''})...`
           );
           executeTrade(chosenType, currentStake, undefined, lockedSym, mDef.name);
           return;
@@ -6876,7 +6914,7 @@ export default function App() {
             const maxAttempts = pauseLimit;
 
             setBotStatusMessage(
-              `[${mDef.shortName} 59s Entry]: Independent Martingale attempt ${attemptNum}/${maxAttempts} executing at 59s (1-min ${chosenType} @ $${currentStake.toFixed(2)})...`
+              `[${mDef.shortName} ${triggerLabel} Entry]: Independent Martingale attempt ${attemptNum}/${maxAttempts} executing at ${triggerLabel} (${Math.max(1, Math.round(paramsRef.current.duration || 1))}-min ${chosenType} @ $${currentStake.toFixed(2)})...`
             );
             executeTrade(chosenType, currentStake, undefined, sym, mDef.name);
           } else if (
@@ -6918,7 +6956,7 @@ export default function App() {
         const nextStakeNow = isIndiv ? calculateCurrentStake(undefined, undefined, sym) : calculateCurrentStake();
         const targetDef = VOLATILITY_MARKETS.find((m) => m.symbol === sym) || { name: deferred.symbolName, shortName: sym };
         setBotStatusMessage(
-          `[${targetDef.shortName} 59s Re-Entry]: Loss confirmed → Opening next trade at 59s (${chosenType} @ $${nextStakeNow.toFixed(2)})...`
+          `[${targetDef.shortName} ${triggerLabel} Re-Entry]: Loss confirmed → Opening next trade at ${triggerLabel} (${chosenType} @ $${nextStakeNow.toFixed(2)})...`
         );
         executeTrade(chosenType, nextStakeNow, undefined, sym, targetDef.name);
         if (!isIndiv) return;
@@ -6977,7 +7015,7 @@ export default function App() {
         }
 
         // Discard stale pending breaks older than 1 candle
-        if (wallCandleEpoch - pending.candleEpoch > 60) {
+        if (wallCandleEpoch - pending.candleEpoch > granSec) {
           marketPendingBreaksRef.current[sym] = null;
           if (sym === paramsRef.current.symbol) pendingStructureBreakRef.current = null;
           continue;
@@ -7023,7 +7061,7 @@ export default function App() {
           const smcExpiryMin = Math.max(1, Math.round(paramsRef.current.duration || 1));
           const smcSettleLabel = smcExpiryMin > 1 ? `${smcExpiryMin - 1}m 59s` : '59s';
           setBotStatusMessage(
-            `[${mDef.shortName} 59s Execution]: ${pending.type} (${pending.direction.toUpperCase()} @ ${pending.level.toFixed(2)}) confirmed at 59s (${currentQuote.toFixed(2)})! Executing ${smcExpiryMin}-min ${chosenType} ($${currentStake.toFixed(2)}) now (settles at ${smcSettleLabel})...`
+            `[${mDef.shortName} ${triggerLabel} Execution]: ${pending.type} (${pending.direction.toUpperCase()} @ ${pending.level.toFixed(2)}) confirmed at ${triggerLabel} (${currentQuote.toFixed(2)})! Executing ${smcExpiryMin}-min ${chosenType} ($${currentStake.toFixed(2)}) now (settles at ${smcSettleLabel})...`
           );
           executeTrade(chosenType, currentStake, breakId, sym, mDef.name);
           if (!isIndiv) {
@@ -7031,11 +7069,11 @@ export default function App() {
           }
           continue;
         } else {
-          // Price wicked past level mid-candle but pulled back inside by 59s: clear armed state without burning the swing level
+          // Price wicked past level mid-candle but pulled back inside by candle close: clear armed state without burning the swing level
           marketPendingBreaksRef.current[sym] = null;
           if (sym === paramsRef.current.symbol) pendingStructureBreakRef.current = null;
           setBotStatusMessage(
-            `[${mDef.shortName} 59s Check]: ${pending.type} wick rejected at 59s (${currentQuote.toFixed(2)} inside ${pending.level.toFixed(2)}). Waiting for next signal...`
+            `[${mDef.shortName} ${triggerLabel} Check]: ${pending.type} wick rejected at ${triggerLabel} (${currentQuote.toFixed(2)} inside ${pending.level.toFixed(2)}). Waiting for next signal...`
           );
         }
       }
@@ -7078,7 +7116,6 @@ export default function App() {
             ? ticksRef.current[ticksRef.current.length - 1].quote
             : (marketTicksRef.current[sym]?.quote ?? latestCandle.close);
 
-        const granSec = candleGranularityRef.current || 60;
         const minSignalEpoch = isIndiv
           ? Math.max(autoTraderStartCandleEpochRef.current, marketMinNextSignalCandleEpochRef.current[sym] || 0)
           : Math.max(autoTraderStartCandleEpochRef.current, minNextSignalCandleEpochRef.current);
@@ -7169,7 +7206,7 @@ export default function App() {
           const smcExpiryMin = Math.max(1, Math.round(paramsRef.current.duration || 1));
           const smcSettleLabel = smcExpiryMin > 1 ? `${smcExpiryMin - 1}m 59s` : '59s';
           setBotStatusMessage(
-            `[${mDef.shortName} 59s Execution]: ${breakAt59s.type} (${breakAt59s.direction.toUpperCase()} @ ${breakAt59s.level.toFixed(2)}) confirmed at 59s! Executing ${smcExpiryMin}-min ${chosenType} ($${currentStake.toFixed(2)}) now (settles at ${smcSettleLabel})...`
+            `[${mDef.shortName} ${triggerLabel} Execution]: ${breakAt59s.type} (${breakAt59s.direction.toUpperCase()} @ ${breakAt59s.level.toFixed(2)}) confirmed at ${triggerLabel}! Executing ${smcExpiryMin}-min ${chosenType} ($${currentStake.toFixed(2)}) now (settles at ${smcSettleLabel})...`
           );
           executeTrade(chosenType, currentStake, breakAt59s.id, sym, mDef.name);
           if (!isIndiv) {
@@ -7222,10 +7259,13 @@ export default function App() {
       if (selectedStrategyRef.current.id !== 'continuous_trade') return;
 
       const isIndiv = individualMultiMarketEnabledRef.current;
+      const granSec = Math.max(60, candleGranularityRef.current || 60);
+      const triggerSec = granSec - 1;
+      const triggerLabel = formatCandleSecondLabel(triggerSec);
       const nowSec = Math.floor(Date.now() / 1000);
-      const secondInCandle = nowSec % 60;
+      const secondInCandle = nowSec % granSec;
       const currentCandleEpoch = nowSec - secondInCandle;
-      const prevCandleEpoch = currentCandleEpoch - 60;
+      const prevCandleEpoch = currentCandleEpoch - granSec;
       const isGraceCatchUpWindow =
         secondInCandle <= 3 &&
         autoTraderStartCandleEpochRef.current > 0 &&
@@ -7261,21 +7301,21 @@ export default function App() {
         isGraceCatchUpWindow &&
         targetSymbols.some((sym) => (continuousCandleEpochTradedRef.current[sym] || 0) < prevCandleEpoch);
 
-      // Continuous Trade places & settles trades strictly at 59 seconds candle time (with 0..3s catch-up if OS sleep delayed :59s while minimized)
-      if (secondInCandle < 59 && !hasPendingContinuousCandle && !hasMissedPrevContinuousCandle) {
-        const secTo59 = 59 - secondInCandle;
+      // Continuous Trade executes strictly at candle close trigger (59s for 1m, 4m 59s for 5m, with 0..3s catch-up if OS sleep delayed while minimized)
+      if (secondInCandle < triggerSec && !hasPendingContinuousCandle && !hasMissedPrevContinuousCandle) {
+        const secToTrigger = Math.max(0, triggerSec - secondInCandle);
         const sym = targetSymbols[0] || paramsRef.current.symbol;
         const mDef = VOLATILITY_MARKETS.find((m) => m.symbol === sym);
         const dir = getLatestChochDirection(sym, smcInput);
         const dirLabel = dir === 'CALL' ? 'BUY (Bullish CHoCH)' : 'SELL (Bearish CHoCH)';
 
         setBotStatusMessage(
-          `[Continuous Trade | ${mDef?.shortName || sym}]: Current direction: ${dirLabel}. Waiting for Candle 59s (in ${secTo59}s)...`
+          `[Continuous Trade | ${mDef?.shortName || sym}]: Current direction: ${dirLabel}. Waiting for Candle ${triggerLabel} (in ${formatCandleSecondLabel(secToTrigger)})...`
         );
         return;
       }
 
-      // At second 59 (or pending virtual spot resolution / brief 0..3s missed-boundary catch-up):
+      // At candle close trigger (or pending virtual spot resolution / brief 0..3s missed-boundary catch-up):
       for (const sym of targetSymbols) {
         const mDef = VOLATILITY_MARKETS.find((m) => m.symbol === sym) || {
           symbol: sym,
@@ -7296,13 +7336,13 @@ export default function App() {
         }
         const hasMissedPrevForSym =
           isGraceCatchUpWindow && (continuousCandleEpochTradedRef.current[sym] || 0) < prevCandleEpoch;
-        if (secondInCandle < 59 && !hasValidPendingForSym && !hasMissedPrevForSym) {
+        if (secondInCandle < triggerSec && !hasValidPendingForSym && !hasMissedPrevForSym) {
           continue;
         }
 
-        const effectiveCandleEpoch = (secondInCandle < 59 && hasValidPendingForSym && pendingEntry)
+        const effectiveCandleEpoch = (secondInCandle < triggerSec && hasValidPendingForSym && pendingEntry)
           ? pendingEntry.candleEpoch
-          : (secondInCandle < 59 && hasMissedPrevForSym)
+          : (secondInCandle < triggerSec && hasMissedPrevForSym)
           ? prevCandleEpoch
           : currentCandleEpoch;
 
@@ -7416,30 +7456,30 @@ export default function App() {
               // Real trade WON at 59s: use default base stake!
               nextStake = p.stake ?? 0.35;
               setBotStatusMessage(
-                `[Continuous Trade 59s | ${mDef.shortName}]: Trade WON at 59s! Continuing with default stake ($${nextStake.toFixed(2)})...`
+                `[Continuous Trade ${triggerLabel} | ${mDef.shortName}]: Trade WON at ${triggerLabel}! Continuing with default stake ($${nextStake.toFixed(2)})...`
               );
             } else {
               nextStake = calculateCurrentStake(undefined, undefined, sym);
               if (Boolean(p.virtualShiftEnabled) && !isInVirtualShiftRef.current) {
                 setBotStatusMessage(
-                  `[Continuous Trade 59s | ${mDef.shortName}]: Virtual Shift WON (+$0.00 Real Impact)! Resuming REAL ACCOUNT with armed stake: $${nextStake.toFixed(2)}.`
+                  `[Continuous Trade ${triggerLabel} | ${mDef.shortName}]: Virtual Shift WON (+$0.00 Real Impact)! Resuming REAL ACCOUNT with armed stake: $${nextStake.toFixed(2)}.`
                 );
               } else if (isModeShiftVActiveAfterSettle) {
                 setBotStatusMessage(
-                  `[Continuous Trade 59s | ${mDef.shortName}]: Mode ${currentModeRef.current} Virtual trade WON (+$0.00 Real Impact). Continuing Mode ${currentModeRef.current} Virtual Count (${modeShiftVirtualLossesRef.current}/${Math.max(1, p.inInterModeVirtualCountThreshold ?? 2)}). Next stake: $${nextStake.toFixed(2)}.`
+                  `[Continuous Trade ${triggerLabel} | ${mDef.shortName}]: Mode ${currentModeRef.current} Virtual trade WON (+$0.00 Real Impact). Continuing Mode ${currentModeRef.current} Virtual Count (${modeShiftVirtualLossesRef.current}/${Math.max(1, p.inInterModeVirtualCountThreshold ?? 2)}). Next stake: $${nextStake.toFixed(2)}.`
                 );
               } else {
                 setBotStatusMessage(
-                  `[Continuous Trade 59s | ${mDef.shortName}]: Virtual trade WON (+$0.00 Real Impact). Continuing on Virtual Count (${virtualCountLossesRef.current}/${Math.max(1, p.virtualCountThreshold ?? 3)}). Next stake: $${nextStake.toFixed(2)}.`
+                  `[Continuous Trade ${triggerLabel} | ${mDef.shortName}]: Virtual trade WON (+$0.00 Real Impact). Continuing on Virtual Count (${virtualCountLossesRef.current}/${Math.max(1, p.virtualCountThreshold ?? 3)}). Next stake: $${nextStake.toFixed(2)}.`
                 );
               }
             }
           } else {
-            // Previous trade was a LOSS at 59s:
+            // Previous trade was a LOSS at candle close:
             if (isRunningVirtual && isShiftActiveAfterSettle) {
               nextStake = p.stake ?? 0.35;
               setBotStatusMessage(
-                `[Continuous Trade 59s | ${mDef.shortName}]: Virtual Shift Loss #${virtualShiftLossCountRef.current}. Staying in Virtual ($${nextStake.toFixed(2)}) until 1 Virtual Win occurs.`
+                `[Continuous Trade ${triggerLabel} | ${mDef.shortName}]: Virtual Shift Loss #${virtualShiftLossCountRef.current}. Staying in Virtual ($${nextStake.toFixed(2)}) until 1 Virtual Win occurs.`
               );
             } else if (isRunningVirtual && Boolean(p.inInterModeEnabled && p.inInterModeVirtualCountEnabled) && currentModeRef.current >= 1) {
               const modeVThresh = Math.max(1, p.inInterModeVirtualCountThreshold ?? 2);
@@ -7447,11 +7487,11 @@ export default function App() {
               nextStake = calculateCurrentStake(undefined, undefined, sym);
               if (!isInModeShiftVirtualRef.current) {
                 setBotStatusMessage(
-                  `[Continuous Trade 59s | ${mDef.shortName}]: Mode ${currentModeRef.current} Virtual Count reached ${curModeVCount}/${modeVThresh} losses! Switched to REAL ACCOUNT -> Next stake: $${nextStake.toFixed(2)}.`
+                  `[Continuous Trade ${triggerLabel} | ${mDef.shortName}]: Mode ${currentModeRef.current} Virtual Count reached ${curModeVCount}/${modeVThresh} losses! Switched to REAL ACCOUNT -> Next stake: $${nextStake.toFixed(2)}.`
                 );
               } else {
                 setBotStatusMessage(
-                  `[Continuous Trade 59s | ${mDef.shortName}]: Mode ${currentModeRef.current} Virtual loss ${curModeVCount}/${modeVThresh}. Next stake: $${nextStake.toFixed(2)}.`
+                  `[Continuous Trade ${triggerLabel} | ${mDef.shortName}]: Mode ${currentModeRef.current} Virtual loss ${curModeVCount}/${modeVThresh}. Next stake: $${nextStake.toFixed(2)}.`
                 );
               }
             } else if (isRunningVirtual && Boolean(p.virtualCountEnabled)) {
@@ -7460,11 +7500,11 @@ export default function App() {
               nextStake = calculateCurrentStake(undefined, undefined, sym);
               if (!isInVirtualCountRef.current) {
                 setBotStatusMessage(
-                  `[Continuous Trade 59s | ${mDef.shortName}]: Virtual Count reached ${curCount}/${threshold} losses! Switched to REAL ACCOUNT -> Next stake: $${nextStake.toFixed(2)}.`
+                  `[Continuous Trade ${triggerLabel} | ${mDef.shortName}]: Virtual Count reached ${curCount}/${threshold} losses! Switched to REAL ACCOUNT -> Next stake: $${nextStake.toFixed(2)}.`
                 );
               } else {
                 setBotStatusMessage(
-                  `[Continuous Trade 59s | ${mDef.shortName}]: Virtual loss ${curCount}/${threshold}. Next stake: $${nextStake.toFixed(2)}.`
+                  `[Continuous Trade ${triggerLabel} | ${mDef.shortName}]: Virtual loss ${curCount}/${threshold}. Next stake: $${nextStake.toFixed(2)}.`
                 );
               }
             } else {
@@ -7478,13 +7518,13 @@ export default function App() {
               }
               setBotStatusMessage(
                 isShiftActiveAfterSettle
-                  ? `[Continuous Trade 59s | ${mDef.shortName}]: Shifted to VIRTUAL (${virtualShiftRealLossesRef.current}/${Math.max(1, p.virtualShiftThreshold ?? 3)} Real Losses). Executing at 59s in Virtual ($${nextStake.toFixed(2)}) until 1 Virtual Win.`
-                  : `[Continuous Trade 59s | ${mDef.shortName}]: Settled LOSS at 59s (-$${(runningTrade.stake || 0.35).toFixed(2)}). Opening next 59s trade with $${nextStake.toFixed(2)}.`
+                  ? `[Continuous Trade ${triggerLabel} | ${mDef.shortName}]: Shifted to VIRTUAL (${virtualShiftRealLossesRef.current}/${Math.max(1, p.virtualShiftThreshold ?? 3)} Real Losses). Executing at ${triggerLabel} in Virtual ($${nextStake.toFixed(2)}) until 1 Virtual Win.`
+                  : `[Continuous Trade ${triggerLabel} | ${mDef.shortName}]: Settled LOSS (-$${(runningTrade.stake || 0.35).toFixed(2)}). Opening next ${triggerLabel} trade with $${nextStake.toFixed(2)}.`
               );
             }
           }
         } else {
-          // Trade already settled at 59s (or initial start): check most recent completed trade
+          // Trade already settled at candle close (or initial start): check most recent completed trade
           const recentTrade = tradeRecordsRef.current.find(
             (t) => (t.symbol === sym || !sym) && (t.status === 'won' || t.status === 'lost')
           ) || tradeRecordsRef.current.find(
@@ -7506,12 +7546,12 @@ export default function App() {
               ? 'Virtual count active'
               : 'Real account active';
             setBotStatusMessage(
-              `[Continuous Trade 59s | ${mDef.shortName}]: Prior trade was virtual. ${countLabel} -> Executing at 59s ($${nextStake.toFixed(2)}).`
+              `[Continuous Trade ${triggerLabel} | ${mDef.shortName}]: Prior trade was virtual. ${countLabel} -> Executing at ${triggerLabel} ($${nextStake.toFixed(2)}).`
             );
           } else if (!recentTrade || isRecentWon) {
             nextStake = p.stake ?? 0.35;
             setBotStatusMessage(
-              `[Continuous Trade 59s | ${mDef.shortName}]: Settled WON at 59s. Executing next 59s trade with default stake ($${nextStake.toFixed(2)})...`
+              `[Continuous Trade ${triggerLabel} | ${mDef.shortName}]: Settled WON. Executing next ${triggerLabel} trade with default stake ($${nextStake.toFixed(2)})...`
             );
           } else {
             if (isAnyCountActive) {
@@ -7523,8 +7563,8 @@ export default function App() {
             }
             setBotStatusMessage(
               isShiftActiveNow
-                ? `[Continuous Trade 59s | ${mDef.shortName}]: Virtual Shift Active (${virtualShiftRealLossesRef.current}/${Math.max(1, p.virtualShiftThreshold ?? 3)} Real Losses). Executing at 59s in Virtual ($${nextStake.toFixed(2)}) until 1 Virtual Win.`
-                : `[Continuous Trade 59s | ${mDef.shortName}]: Settled LOSS at 59s (-$${(recentTrade.stake || 0.35).toFixed(2)}). Executing next 59s trade with $${nextStake.toFixed(2)}.`
+                ? `[Continuous Trade ${triggerLabel} | ${mDef.shortName}]: Virtual Shift Active (${virtualShiftRealLossesRef.current}/${Math.max(1, p.virtualShiftThreshold ?? 3)} Real Losses). Executing at ${triggerLabel} in Virtual ($${nextStake.toFixed(2)}) until 1 Virtual Win.`
+                : `[Continuous Trade ${triggerLabel} | ${mDef.shortName}]: Settled LOSS (-$${(recentTrade.stake || 0.35).toFixed(2)}). Executing next ${triggerLabel} trade with $${nextStake.toFixed(2)}.`
             );
           }
         }
@@ -7535,7 +7575,7 @@ export default function App() {
 
         if (prevDirection && prevDirection !== chosenDirection) {
           setBotStatusMessage(
-            `[Continuous Trade CHoCH Shift]: ${mDef.shortName} flipped from ${prevDirection === 'CALL' ? 'BUY' : 'SELL'} to ${chosenDirection === 'CALL' ? 'BUY (Bullish CHoCH)' : 'SELL (Bearish CHoCH)'}! Placing new trade at 59s.`
+            `[Continuous Trade CHoCH Shift]: ${mDef.shortName} flipped from ${prevDirection === 'CALL' ? 'BUY' : 'SELL'} to ${chosenDirection === 'CALL' ? 'BUY (Bullish CHoCH)' : 'SELL (Bearish CHoCH)'}! Placing new trade at ${triggerLabel}.`
           );
         }
         continuousDirectionRef.current[sym] = chosenDirection;
@@ -7578,9 +7618,11 @@ export default function App() {
 
       if (selectedStrategyRef.current.id === 'smc_structure_confluence') {
         const curSecNow = Math.floor(Date.now() / 1000);
-        const curSecInCandle = curSecNow % 60;
-        if (curSecInCandle < 59) {
-          // Strictly wait for Candle 59s; checkAndExecuteSmcBreak will arm or execute at 59s
+        const curGranSec = Math.max(60, candleGranularityRef.current || 60);
+        const curTriggerSec = curGranSec - 1;
+        const curSecInCandle = curSecNow % curGranSec;
+        if (curSecInCandle < curTriggerSec) {
+          // Strictly wait for active candle timeframe close (e.g. 59s for 1m, 4m 59s for 5m); checkAndExecuteSmcBreak will arm
           checkAndExecuteSmcBreak();
           return;
         }
@@ -7616,7 +7658,7 @@ export default function App() {
                 : calculateCurrentStake();
               const targetDef = VOLATILITY_MARKETS.find((m) => m.symbol === targetKey) || { name: entry.symbolName, shortName: targetKey };
               setBotStatusMessage(
-                `[${targetDef.shortName} 59s Re-Entry]: Opening next trade at 59s (${chosenType} @ $${nextStakeNow.toFixed(2)})...`
+                `[${targetDef.shortName} ${formatCandleSecondLabel(curTriggerSec)} Re-Entry]: Opening next trade at ${formatCandleSecondLabel(curTriggerSec)} (${chosenType} @ $${nextStakeNow.toFixed(2)})...`
               );
               executeTrade(chosenType, nextStakeNow, undefined, targetKey, targetDef.name);
               return;
@@ -7694,7 +7736,9 @@ export default function App() {
     const runTradingEngineTick = () => {
       const isPageHidden = typeof document !== 'undefined' && document.hidden;
       const nowSec = Math.floor(Date.now() / 1000);
-      const secondInCandle = nowSec % 60;
+      const granSec = Math.max(60, candleGranularityRef.current || 60);
+      const triggerSec = granSec - 1;
+      const secondInCandle = nowSec % granSec;
 
       // Auto-heal and auto-settle expired open trades in tradeRecordsRef at candle timer :59s:
       for (const rec of tradeRecordsRef.current) {
@@ -7776,7 +7820,7 @@ export default function App() {
         // Update real-time scan status across all volatility markets (skip redundant React grid re-renders while minimized)
         if (!isPageHidden) {
           const scanItems: Record<string, MultiMarketScanItem> = {};
-          const secRemaining = Math.max(0, 60 - secondInCandle);
+          const secRemaining = Math.max(0, granSec - secondInCandle);
 
           VOLATILITY_MARKETS.forEach((m) => {
             const sym = m.symbol;
@@ -7877,20 +7921,25 @@ export default function App() {
               } for simulated trade setup. Real capital safe!`
             );
           } else if (selectedStrategyRef.current.id === 'smc_structure_confluence' && armedPending) {
+            const triggerLabel = formatCandleSecondLabel(triggerSec);
+            const candleProgress = `${formatCandleSecondLabel(secondInCandle)}/${granSec === 60 ? '60s' : formatCandleSecondLabel(granSec)}`;
             setBotStatusMessage(
-              `[${vCountPrefix}Candle: ${secondInCandle}s/60s | $${currentStake.toFixed(2)}${
+              `[${vCountPrefix}Candle: ${candleProgress} | $${currentStake.toFixed(2)}${
                 step > 0 ? ` (Step ${step})` : ''
-              }${pauseIndicator}]: ${armedPending.type} (${armedPending.direction.toUpperCase()} @ ${armedPending.level.toFixed(2)}) detected on ${armedPending.symbolName || armedPending.symbol}. Waiting for Candle 59s (${Math.max(0, 59 - secondInCandle)}s)...`
+              }${pauseIndicator}]: ${armedPending.type} (${armedPending.direction.toUpperCase()} @ ${armedPending.level.toFixed(2)}) detected on ${armedPending.symbolName || armedPending.symbol}. Waiting for Candle ${triggerLabel} (${formatCandleSecondLabel(Math.max(0, triggerSec - secondInCandle))})...`
             );
           } else if (isMulti) {
+            const triggerLabel = formatCandleSecondLabel(triggerSec);
+            const candleProgress = `${formatCandleSecondLabel(secondInCandle)}/${granSec === 60 ? '60s' : formatCandleSecondLabel(granSec)}`;
             setBotStatusMessage(
-              `[${vCountPrefix}Candle: ${secondInCandle}s/60s | $${currentStake.toFixed(2)}${
+              `[${vCountPrefix}Candle: ${candleProgress} | $${currentStake.toFixed(2)}${
                 step > 0 ? ` (Step ${step})` : ''
-              }${pauseIndicator}]: Multi-Market Active: Scanning ${activeCount} Volatilities for BOS/CHoCH breakouts (executes & settles at 59s)...`
+              }${pauseIndicator}]: Multi-Market Active: Scanning ${activeCount} Volatilities for BOS/CHoCH breakouts (executes at ${triggerLabel})...`
             );
           } else {
+            const candleProgress = `${formatCandleSecondLabel(secondInCandle)}/${granSec === 60 ? '60s' : formatCandleSecondLabel(granSec)}`;
             setBotStatusMessage(
-              `[${vCountPrefix}Candle: ${secondInCandle}s/60s | $${currentStake.toFixed(2)}${
+              `[${vCountPrefix}Candle: ${candleProgress} | $${currentStake.toFixed(2)}${
                 step > 0 ? ` (Step ${step})` : ''
               }${pauseIndicator}]: Monitoring ${paramsRef.current.symbolName}. High: ${highStr} | Low: ${lowStr} | Price: ${quoteStr}`
             );
@@ -8865,7 +8914,8 @@ export default function App() {
     const allCandidates: TradeRecord[] = [];
     const now = Date.now();
     const curSec = Math.floor(now / 1000);
-    const curCandle = curSec - (curSec % 60);
+    const curGran = Math.max(60, candleGranularityRef.current || 60);
+    const curCandle = curSec - (curSec % curGran);
 
     const isRunning = (t?: TradeRecord | null) =>
       Boolean(t && t.status === 'open' && t.contractId);
@@ -8891,7 +8941,7 @@ export default function App() {
     if (allCandidates.length === 0) return;
 
     // 2. IMMEDIATELY (synchronously before any async network await) register and lock all running trades!
-    let minRemaining = 59;
+    let minRemaining = Infinity;
     for (const t of allCandidates) {
       if (t.symbol) {
         activeTradesRef.current.set(t.symbol, t);
@@ -8909,7 +8959,7 @@ export default function App() {
       activeTradeRef.current = allCandidates[0];
     }
     setActiveTrades(Array.from(activeTradesRef.current.values()));
-    setActiveTradeCountdown(minRemaining);
+    setActiveTradeCountdown(minRemaining === Infinity ? 0 : minRemaining);
     autoRecoveryStorage.saveActiveTrades(Array.from(activeTradesRef.current.values()));
 
     // 3. For any trade that is STILL RUNNING (< candle :59s settlement target), maintain its position!
@@ -8971,8 +9021,10 @@ export default function App() {
             const remainingSec = Math.max(0, targetSettleSec - nowSecDetail);
             setActiveTradeCountdown(remainingSec);
             derivWs.subscribeProposalOpenContract(cId);
+            const expMin = Math.max(1, Math.round(runningTrade.durationMinutes ?? paramsRef.current.duration ?? 1));
+            const settleLabel = expMin > 1 ? `${expMin - 1}m 59s` : '59s';
             setBotStatusMessage(
-              `[Trade In-Flight Resumed]: Monitoring Trade #${cId} (${remainingSec}s remaining). Auto-settling at 59s.`
+              `[Trade In-Flight Resumed]: Monitoring Trade #${cId} (${formatCandleSecondLabel(remainingSec)} remaining). Auto-settling at ${settleLabel}.`
             );
             continue;
           }
@@ -10073,6 +10125,14 @@ export default function App() {
       markNextCandlesStructuresHistoricalRef.current = true;
     }
 
+    const nowSec = Math.floor(Date.now() / 1000);
+    autoTraderStartCandleEpochRef.current = nowSec - (nowSec % normalized);
+    lastExecutedCandleEpochRef.current = 0;
+    marketLastExecutedCandleEpochRef.current = {};
+    minNextSignalCandleEpochRef.current = 0;
+    marketMinNextSignalCandleEpochRef.current = {};
+    continuousCandleEpochTradedRef.current = {};
+
     candlesRef.current = [];
     setCandles([]);
     setIsLoadingCandles(true);
@@ -10091,8 +10151,9 @@ export default function App() {
     }
 
     const tfOpt = getCandleTimeframeOption(normalized);
+    const triggerLabel = formatCandleSecondLabel(normalized - 1);
     setBotStatusMessage(
-      `Chart candle timeframe switched to ${tfOpt.name} (${tfOpt.label}). BOS & CHoCH structures recalculated on ${tfOpt.label} candles.`
+      `Chart candle timeframe switched to ${tfOpt.name} (${tfOpt.label}). BOS & CHoCH structures recalculated on ${tfOpt.label} candles — trade execution aligned to ${triggerLabel}.`
     );
   }, [fetchCandlesForMarket]);
 
@@ -10205,7 +10266,8 @@ export default function App() {
       symbolName: market.name,
     }));
     const nowSec = Math.floor(Date.now() / 1000);
-    const currCandle = nowSec - (nowSec % 60);
+    const curGran = Math.max(60, candleGranularityRef.current || 60);
+    const currCandle = nowSec - (nowSec % curGran);
     autoTraderStartCandleEpochRef.current = currCandle;
     minNextSignalCandleEpochRef.current = currCandle;
     lastExecutedCandleEpochRef.current = currCandle;
@@ -10287,10 +10349,11 @@ export default function App() {
       isTradePendingRef.current = false;
 
       const nowSec = Math.floor(Date.now() / 1000);
+      const curGran = Math.max(60, candleGranularityRef.current || 60);
       autoTraderStartTimeRef.current = nowSec;
       const candlesList = candlesRef.current;
       const currentCandleEpoch =
-        candlesList.length > 0 ? candlesList[candlesList.length - 1].epoch : nowSec - (nowSec % 60);
+        candlesList.length > 0 ? candlesList[candlesList.length - 1].epoch : nowSec - (nowSec % curGran);
       autoTraderStartCandleEpochRef.current = currentCandleEpoch;
 
       // Mark all pre-existing structures as historical so they are never traded
@@ -10349,11 +10412,14 @@ export default function App() {
         continuousDirectionRef.current[sym] = currentChochDir;
         const actionLabel = currentChochDir === 'CALL' ? 'BUY (Rise)' : 'SELL (Fall)';
         const chochLabel = currentChochDir === 'CALL' ? 'Bullish CHoCH' : 'Bearish CHoCH';
-        const secondInCandle = nowSec % 60;
-        const secTo59 = 59 - secondInCandle;
+        const secondInCandle = nowSec % curGran;
+        const triggerSec = curGran - 1;
+        const triggerLabel = formatCandleSecondLabel(triggerSec);
+        const secToTrigger = Math.max(0, triggerSec - secondInCandle);
+        const tfOpt = getCandleTimeframeOption(curGran);
 
         if (multiMarketEnabledRef.current) {
-          derivWs.subscribeMultiMarkets(selectedMarketsRef.current, candleGranularityRef.current || 60);
+          derivWs.subscribeMultiMarkets(selectedMarketsRef.current, curGran);
           for (const s of selectedMarketsRef.current) {
             initializeMarketCandlesIfEmpty(s);
             continuousDirectionRef.current[s] = getLatestChochDirection(s);
@@ -10363,7 +10429,7 @@ export default function App() {
         setBotStatusMessage(
           `[Continuous Trade Started | $${currentStake.toFixed(2)}${
             step > 0 ? ` (Martingale Step ${step})` : ''
-          }]: Detected ${chochLabel} on ${params.symbolName} -> Continuous ${actionLabel} at 59s of every candle (settles at 59s). Next entry in ${secTo59}s...`
+          }]: Detected ${chochLabel} on ${params.symbolName} -> Continuous ${actionLabel} at ${triggerLabel} of every ${tfOpt.label} candle. Next entry in ${formatCandleSecondLabel(secToTrigger)}...`
         );
         checkAndExecuteContinuousTradeRef.current();
       } else if (multiMarketEnabledRef.current) {
