@@ -801,7 +801,12 @@ export default function App() {
     (() => {
       const now = Date.now();
       const isRunning = (t?: TradeRecord | null) =>
-        Boolean(t && t.status === 'open' && t.contractId && (now - (t.purchaseTime || 0)) < 65000);
+        Boolean(
+          t &&
+            t.status === 'open' &&
+            t.contractId &&
+            (now - (t.purchaseTime || 0)) < Math.max(65000, ((t.durationMinutes || 1) * 60 + 10) * 1000)
+        );
       const single = autoRecoveryStorage.loadActiveTrade();
       if (isRunning(single)) return single;
       const list = autoRecoveryStorage.loadActiveTrades();
@@ -880,6 +885,7 @@ export default function App() {
         isInVirtualShift: boolean;
         virtualShiftRealLosses: number;
         virtualShiftLossCount: number;
+        marketState?: MarketMartingaleState;
       }
     >
   >(new Map());
@@ -902,6 +908,7 @@ export default function App() {
         isInVirtualShift: boolean;
         virtualShiftRealLosses: number;
         virtualShiftLossCount: number;
+        marketState?: MarketMartingaleState;
       }
     >
   >(new Map());
@@ -1047,7 +1054,12 @@ export default function App() {
     const list: TradeRecord[] = [];
     const now = Date.now();
     const isRunning = (t?: TradeRecord | null) =>
-      Boolean(t && t.status === 'open' && t.contractId && (now - (t.purchaseTime || 0)) < 65000);
+      Boolean(
+        t &&
+          t.status === 'open' &&
+          t.contractId &&
+          (now - (t.purchaseTime || 0)) < Math.max(65000, ((t.durationMinutes || 1) * 60 + 10) * 1000)
+      );
 
     const savedList = autoRecoveryStorage.loadActiveTrades();
     if (Array.isArray(savedList)) {
@@ -1074,7 +1086,13 @@ export default function App() {
         const list: [string, TradeRecord][] = [];
         const now = Date.now();
         const isRunning = (t?: TradeRecord | null) =>
-          Boolean(t && t.status === 'open' && t.contractId && t.symbol && (now - (t.purchaseTime || 0)) < 65000);
+          Boolean(
+            t &&
+              t.status === 'open' &&
+              t.contractId &&
+              t.symbol &&
+              (now - (t.purchaseTime || 0)) < Math.max(65000, ((t.durationMinutes || 1) * 60 + 10) * 1000)
+          );
 
         const savedList = autoRecoveryStorage.loadActiveTrades();
         if (Array.isArray(savedList)) {
@@ -1097,14 +1115,8 @@ export default function App() {
     )
   );
 
-  // Keep activeTradeRef and activeTrades synchronized, and automatically persist running trades
+  // Keep activeTradeRef and activeTrades persisted cleanly without clobbering concurrent Map entries
   useEffect(() => {
-    activeTradesRef.current.clear();
-    activeTrades.forEach((t) => {
-      if (t.symbol) {
-        activeTradesRef.current.set(t.symbol, t);
-      }
-    });
     activeTradeRef.current = activeTrades.length > 0 ? activeTrades[0] : null;
     autoRecoveryStorage.saveActiveTrades(activeTrades);
   }, [activeTrades]);
@@ -1112,6 +1124,14 @@ export default function App() {
   const handleToggleIndividualMultiMarket = useCallback((enabled: boolean) => {
     setIndividualMultiMarketEnabled(enabled);
     individualMultiMarketEnabledRef.current = enabled;
+    if (enabled) {
+      setRecoveryLockedMarket(null);
+      recoveryLockedMarketRef.current = null;
+      setIsPausedAwaitingSignal(false);
+      isPausedAwaitingSignalRef.current = false;
+      setCycleLossCount(0);
+      cycleLossCountRef.current = 0;
+    }
     try {
       localStorage.setItem('deriv_individual_multi_market_enabled', String(enabled));
     } catch {}
@@ -1296,9 +1316,69 @@ export default function App() {
     // Payout rate on Deriv (standard Rise/Fall is 83%, or user-configured autoMartingalePayoutPercent)
     const payoutPercent = p.autoMartingalePayoutPercent || 83;
     const payoutRate = payoutPercent / 100;
+    const records = tradeRecordsRef.current.length > 0 ? tradeRecordsRef.current : autoRecoveryStorage.loadTradeRecords();
+
+    // INDIVIDUAL MULTI-MARKET MARTINGALE (evaluated BEFORE global streak check so another market's win NEVER resets this market!):
+    if (individualMultiMarketEnabledRef.current && !p.inInterModeEnabled && symbolOverride) {
+      const mState = marketMartingaleStatesRef.current[symbolOverride];
+      const mStep = typeof stepOverride === 'number' ? stepOverride : (mState?.currentMartingaleStep ?? 0);
+      const mLoss = typeof lossOverride === 'number' ? lossOverride : (mState?.accumulatedLoss ?? 0);
+
+      const symRecords = records.filter((t) => t.symbol === symbolOverride);
+      const { totalLoss: symCycleLoss, consecutiveCount: symConsecCount } = calculateConsecutiveCycleLoss(symRecords);
+
+      const symPendingLossList = (
+        (symConsecCount > 0 && symCycleLoss > 0)
+          ? (
+              (correctedLossItemsRef.current && correctedLossItemsRef.current.length > 0)
+                ? correctedLossItemsRef.current
+                : (autoRecoveryStorage.loadCorrectedLossItems() || [])
+            ).filter((item) => item.status === 'pending_recovery' && item.symbol === symbolOverride)
+          : []
+      );
+
+      let symPendingCorrectedStake = 0;
+      if (symPendingLossList.length > 0) {
+        const totalSymPending = symPendingLossList.reduce((acc, curr) => {
+          const { totalLoss } = calculateConsecutiveCycleLoss(symRecords, curr.contractId);
+          return acc + Math.max(curr.lossAmount || 0, totalLoss);
+        }, 0);
+        const maxItemStake = symPendingLossList.reduce((max, item) => Math.max(max, item.recoveryStake || 0), 0);
+        const calcRec = Math.ceil((totalSymPending / payoutRate) * 100) / 100;
+        symPendingCorrectedStake = Math.max(maxItemStake, calcRec);
+      }
+
+      if (mLoss <= 0 && mStep <= 0 && symPendingCorrectedStake <= 0) {
+        return Number(base.toFixed(2));
+      }
+
+      let indivStake = base;
+      if (mLoss > 0) {
+        const requiredRecoveryStake = Math.ceil((mLoss / payoutRate) * 100) / 100;
+        if (!p.autoMartingaleEnabled && mStep > 0) {
+          const factor = Math.max(1.05, p.multiplier);
+          const rawMultiplier = Math.pow(factor, mStep);
+          const multiplierStake = Number((base * rawMultiplier).toFixed(2));
+          indivStake = Math.max(multiplierStake, requiredRecoveryStake);
+        } else {
+          indivStake = Math.max(Number(base.toFixed(2)), requiredRecoveryStake);
+        }
+      } else if (mStep > 0) {
+        const factor = Math.max(1.05, p.multiplier);
+        const rawMultiplier = Math.pow(factor, mStep);
+        indivStake = Number((base * rawMultiplier).toFixed(2));
+      } else {
+        indivStake = Number(base.toFixed(2));
+      }
+
+      if (symPendingCorrectedStake > 0) {
+        return Math.max(indivStake, symPendingCorrectedStake);
+      }
+
+      return indivStake;
+    }
 
     // Check recent trade history cycle loss for real trades:
-    const records = tradeRecordsRef.current.length > 0 ? tradeRecordsRef.current : autoRecoveryStorage.loadTradeRecords();
     const { totalLoss: currentCycleLoss, consecutiveCount } = calculateConsecutiveCycleLoss(records);
 
     const activeSeqLoss = Math.max(modeAccumulatedLossRef.current, accumulatedLossRef.current);
@@ -1340,44 +1420,6 @@ export default function App() {
       const maxItemStake = pendingLossList.reduce((max, item) => Math.max(max, item.recoveryStake || 0), 0);
       const calculatedRecoveryStake = Math.ceil((totalPendingCorrectedLoss / payoutRate) * 100) / 100;
       pendingCorrectedRecoveryStake = Math.max(maxItemStake, calculatedRecoveryStake);
-    }
-
-    // INDIVIDUAL MULTI-MARKET MARTINGALE:
-    // When enabled (and In-Mode & Steps is NOT overriding it), calculate stake based on this market's independent sequence
-    if (individualMultiMarketEnabledRef.current && !p.inInterModeEnabled && symbolOverride) {
-      const mState = marketMartingaleStatesRef.current[symbolOverride];
-      const mStep = typeof stepOverride === 'number' ? stepOverride : (mState?.currentMartingaleStep ?? 0);
-      const mLoss = typeof lossOverride === 'number' ? lossOverride : (mState?.accumulatedLoss ?? 0);
-
-      // If no loss or steps for this market, return base stake immediately
-      if (mLoss <= 0 && mStep <= 0) {
-        return Number(base.toFixed(2));
-      }
-
-      let indivStake = base;
-      if (mLoss > 0) {
-        const requiredRecoveryStake = Math.ceil((mLoss / payoutRate) * 100) / 100;
-        if (!p.autoMartingaleEnabled && mStep > 0) {
-          const factor = Math.max(1.05, p.multiplier);
-          const rawMultiplier = Math.pow(factor, mStep);
-          const multiplierStake = Number((base * rawMultiplier).toFixed(2));
-          indivStake = Math.max(multiplierStake, requiredRecoveryStake);
-        } else {
-          indivStake = Math.max(Number(base.toFixed(2)), requiredRecoveryStake);
-        }
-      } else if (mStep > 0) {
-        const factor = Math.max(1.05, p.multiplier);
-        const rawMultiplier = Math.pow(factor, mStep);
-        indivStake = Number((base * rawMultiplier).toFixed(2));
-      } else {
-        indivStake = Number(base.toFixed(2));
-      }
-
-      if (pendingCorrectedRecoveryStake > 0 && consecutiveCount > 0) {
-        return Math.max(indivStake, pendingCorrectedRecoveryStake);
-      }
-
-      return indivStake;
     }
 
     // Check In-Mode & Steps Martingale:
@@ -1916,7 +1958,7 @@ export default function App() {
       // STRICT POST-MARTINGALE LOCK GUARD:
       // If the system is currently locked to a market during an active, incomplete Post-Martingale cycle,
       // all other markets are strictly blocked from executing any trade until the cycle completes or wins!
-      if (recoveryLockedMarketRef.current && !isPausedAwaitingSignalRef.current) {
+      if (!isIndiv && recoveryLockedMarketRef.current && !isPausedAwaitingSignalRef.current) {
         const lockedSym = recoveryLockedMarketRef.current.symbol;
         if (targetSymbol !== lockedSym) {
           console.warn(
@@ -1961,10 +2003,15 @@ export default function App() {
       }
 
       if (isIndiv) {
-        // Enforce user-configured "Trade at a time" limit
+        // Enforce user-configured "Trade at a time" limit across both SMC & Continuous strategies
         const maxConcurrent = Math.max(1, paramsRef.current.maxConcurrentTrades || 1);
-        const currentActiveCount = activeTradesRef.current.size + executingMarketsRef.current.size;
-        if (!isContinuous && currentActiveCount >= maxConcurrent) {
+        const busySyms = new Set<string>([
+          ...Array.from(activeTradesRef.current.keys()),
+          ...Array.from(executingMarketsRef.current),
+        ]);
+        busySyms.delete(targetSymbol);
+        const currentActiveCount = busySyms.size;
+        if (currentActiveCount >= maxConcurrent) {
           return;
         }
 
@@ -1981,7 +2028,7 @@ export default function App() {
             .map((m) => m.symbol)
         );
         const unfulfilledMartingales = Array.from(activeNextCandleMartingaleSyms).filter(
-          (s) => !activeTradesRef.current.has(s) && !executingMarketsRef.current.has(s)
+          (s) => s !== targetSymbol && !busySyms.has(s)
         ).length;
         if (!isContinuous && !activeNextCandleMartingaleSyms.has(targetSymbol) && !isTargetRecovering && (currentActiveCount + unfulfilledMartingales) >= maxConcurrent) {
           return;
@@ -2076,19 +2123,27 @@ export default function App() {
         (correctedLossItemsRef.current && correctedLossItemsRef.current.length > 0)
           ? correctedLossItemsRef.current
           : (autoRecoveryStorage.loadCorrectedLossItems() || [])
-      ).filter((item) => item.status === 'pending_recovery');
+      ).filter((item) => item.status === 'pending_recovery' && (!isIndiv || p.inInterModeEnabled || item.symbol === targetSymbol));
 
       if (pendingLossList.length > 0 && !shouldExecuteVirtual && !(p.inInterModeEnabled && currentModeRef.current >= 1)) {
-        const records = tradeRecordsRef.current.length > 0 ? tradeRecordsRef.current : autoRecoveryStorage.loadTradeRecords();
-        const { totalLoss: cycleLoss } = calculateConsecutiveCycleLoss(records);
+        const rawRecords = tradeRecordsRef.current.length > 0 ? tradeRecordsRef.current : autoRecoveryStorage.loadTradeRecords();
+        const scopedRecords = (isIndiv && !p.inInterModeEnabled)
+          ? rawRecords.filter((t) => t.symbol === targetSymbol)
+          : rawRecords;
+        const { totalLoss: cycleLoss, consecutiveCount: scopedConsec } = calculateConsecutiveCycleLoss(scopedRecords);
 
-        const payoutRate = (p.autoMartingalePayoutPercent || 83) / 100;
-        const totalPending = pendingLossList.reduce((acc, curr) => acc + (curr.lossAmount || 0), 0);
-        const maxItemRecovery = pendingLossList.reduce((max, item) => Math.max(max, item.recoveryStake || 0), 0);
-        const effectiveLoss = Math.max(totalPending, cycleLoss, accumulatedLossRef.current);
-        const reqRecovery = Math.max(maxItemRecovery, Math.ceil((effectiveLoss / payoutRate) * 100) / 100);
-        if (reqRecovery > currentStake) {
-          currentStake = reqRecovery;
+        if (scopedConsec > 0 || !(isIndiv && !p.inInterModeEnabled)) {
+          const payoutRate = (p.autoMartingalePayoutPercent || 83) / 100;
+          const totalPending = pendingLossList.reduce((acc, curr) => acc + (curr.lossAmount || 0), 0);
+          const maxItemRecovery = pendingLossList.reduce((max, item) => Math.max(max, item.recoveryStake || 0), 0);
+          const baseLossRef = (isIndiv && !p.inInterModeEnabled)
+            ? (marketMartingaleStatesRef.current[targetSymbol]?.accumulatedLoss ?? 0)
+            : accumulatedLossRef.current;
+          const effectiveLoss = Math.max(totalPending, cycleLoss, baseLossRef);
+          const reqRecovery = Math.max(maxItemRecovery, Math.ceil((effectiveLoss / payoutRate) * 100) / 100);
+          if (reqRecovery > currentStake) {
+            currentStake = reqRecovery;
+          }
         }
       }
 
@@ -2174,7 +2229,14 @@ export default function App() {
           }
 
           activeTradesRef.current.set(targetSymbol, openRecord);
-          setActiveTrades(Array.from(activeTradesRef.current.values()));
+          setActiveTrades((prev) => {
+            const filtered = prev.filter(
+              (t) => t.symbol !== targetSymbol && String(t.contractId) !== String(openRecord.contractId)
+            );
+            const next = [...filtered, openRecord];
+            autoRecoveryStorage.saveActiveTrades(next);
+            return next;
+          });
           activeTradeRef.current = openRecord;
           autoRecoveryStorage.saveActiveTrade(openRecord);
           autoRecoveryStorage.saveActiveTrades(Array.from(activeTradesRef.current.values()));
@@ -2203,9 +2265,11 @@ export default function App() {
           return;
         } finally {
           executingMarketsRef.current.delete(targetSymbol);
-          setIsTradePending(false);
-          isTradePendingRef.current = false;
-          isExecutingTradeRef.current = false;
+          if (executingMarketsRef.current.size === 0) {
+            setIsTradePending(false);
+            isTradePendingRef.current = false;
+            isExecutingTradeRef.current = false;
+          }
         }
       }
 
@@ -2462,7 +2526,14 @@ export default function App() {
         openRecord.settleTimeRemaining = initialRemaining;
 
         activeTradesRef.current.set(targetSymbol, openRecord);
-        setActiveTrades(Array.from(activeTradesRef.current.values()));
+        setActiveTrades((prev) => {
+          const filtered = prev.filter(
+            (t) => t.symbol !== targetSymbol && String(t.contractId) !== String(openRecord.contractId)
+          );
+          const next = [...filtered, openRecord];
+          autoRecoveryStorage.saveActiveTrades(next);
+          return next;
+        });
         activeTradeRef.current = openRecord;
         autoRecoveryStorage.saveActiveTrade(openRecord);
         autoRecoveryStorage.saveActiveTrades(Array.from(activeTradesRef.current.values()));
@@ -2481,7 +2552,7 @@ export default function App() {
 
         lastTradeDirectionRef.current = (type === 'PUT' ? 'PUT' : 'CALL') as 'CALL' | 'PUT';
         // If system was paused waiting for a fresh signal, executing this new signal resumes active trading
-        if (isPausedAwaitingSignalRef.current) {
+        if (!isIndiv && isPausedAwaitingSignalRef.current) {
           isPausedAwaitingSignalRef.current = false;
           setIsPausedAwaitingSignal(false);
           cycleLossCountRef.current = 0;
@@ -2532,7 +2603,9 @@ export default function App() {
                   barrier: barrier ?? existingMapEntry.barrier,
                 };
                 activeTradesRef.current.set(updatedMapEntry.symbol || targetSymbol, updatedMapEntry);
-                setActiveTrades(Array.from(activeTradesRef.current.values()));
+                setActiveTrades((prev) =>
+                  prev.map((t) => (Number(t.contractId) === contractId ? updatedMapEntry : t))
+                );
               }
               tradeRecordsRef.current = tradeRecordsRef.current.map((t) =>
                 Number(t.contractId) === contractId
@@ -2569,9 +2642,11 @@ export default function App() {
         setBotStatusMessage(`Trade order error: ${err.message || 'Failed to submit trade'}`);
       } finally {
         executingMarketsRef.current.delete(targetSymbol);
-        setIsTradePending(false);
-        isTradePendingRef.current = false;
-        isExecutingTradeRef.current = false;
+        if (executingMarketsRef.current.size === 0) {
+          setIsTradePending(false);
+          isTradePendingRef.current = false;
+          isExecutingTradeRef.current = false;
+        }
       }
     },
     [calculateCurrentStake, account, currency, appId, executeBrokerTradeDirectly, getTradeTargetSettleSec]
@@ -2674,11 +2749,183 @@ export default function App() {
 
           // 3. Calculate consecutive cycle loss (real-only for monetary recovery) + Post-Martingale loss count (ALL losses: virtual + real)
           const recordsToScan = allRecordsAfterCorrection.length > 0 ? allRecordsAfterCorrection : tradeRecordsRef.current;
+          const savedPreWin = preWinPhaseStateRef.current.get(contractId);
+          const isIndivCase1 = individualMultiMarketEnabledRef.current && !p.inInterModeEnabled;
+          const targetSymbolCase1 = finishedTrade.symbol || p.symbol;
+
+          if (isIndivCase1) {
+            const symRecords = recordsToScan.filter((t) => t.symbol === targetSymbolCase1);
+            const { totalLoss: symCycleLoss, consecutiveCount: symConsecCount } = calculateConsecutiveCycleLoss(
+              symRecords,
+              contractId
+            );
+            const prevM = savedPreWin?.marketState || marketMartingaleStatesRef.current[targetSymbolCase1] || {
+              symbol: targetSymbolCase1,
+              currentMartingaleStep: 0,
+              accumulatedLoss: 0,
+              cycleLossCount: 0,
+              isPausedAwaitingSignal: false,
+            };
+            const symAllConsec = calculateConsecutiveLossesAll(symRecords, contractId);
+            const symPhaseLossCount = savedPreWin?.marketState
+              ? (savedPreWin.marketState.cycleLossCount || 0) + 1
+              : Math.max((prevM.cycleLossCount || 0) + 1, symConsecCount, symAllConsec);
+
+            const symAccumulatedLoss = Math.max(lossStake, symCycleLoss, Number(((prevM.accumulatedLoss || 0) + lossStake).toFixed(2)));
+            const symNextStep = Math.max(symConsecCount, (prevM.currentMartingaleStep || 0) + 1);
+            const mDefCase1 = VOLATILITY_MARKETS.find((m) => m.symbol === targetSymbolCase1);
+            const symNameCase1 = finishedTrade.symbolName || mDefCase1?.name || targetSymbolCase1;
+            const maxMartingaleLimit = Math.max(1, p.maxMultiplier || 5);
+            const maxAction = p.maxMartingaleAction || 'stop';
+
+            if (!isTradeRecordVirtual(finishedTrade) && symNextStep >= maxMartingaleLimit) {
+              if (maxAction === 'stop') {
+                setIsAutoTrading(false);
+                isAutoTradingRef.current = false;
+                autoRecoveryStorage.saveAutoTradingState(false);
+                setBotStatusMessage(
+                  `[${mDefCase1?.shortName || targetSymbolCase1} Max Martingale Reached (${symNextStep}/${maxMartingaleLimit} Losses)]: Reached ${maxMartingaleLimit} consecutive martingale losses (-$${symAccumulatedLoss.toFixed(2)}). Auto-trading STOPPED.`
+                );
+              } else {
+                const resetMState: MarketMartingaleState = {
+                  symbol: targetSymbolCase1,
+                  currentMartingaleStep: 0,
+                  accumulatedLoss: 0,
+                  cycleLossCount: 0,
+                  isPausedAwaitingSignal: false,
+                  updatedAt: Date.now(),
+                };
+                marketMartingaleStatesRef.current[targetSymbolCase1] = resetMState;
+                setMarketMartingaleStates((prev) => {
+                  const updated = { ...prev, [targetSymbolCase1]: resetMState };
+                  autoRecoveryStorage.saveMarketMartingaleStates(updated);
+                  return updated;
+                });
+                setCorrectedLossItems((prev) => {
+                  const updated = prev.filter((item) => item.symbol !== targetSymbolCase1);
+                  autoRecoveryStorage.saveCorrectedLossItems(updated);
+                  correctedLossItemsRef.current = updated;
+                  return updated;
+                });
+                setBotStatusMessage(
+                  `[${mDefCase1?.shortName || targetSymbolCase1} Max Martingale Reached (${symNextStep}/${maxMartingaleLimit} Losses)]: RESET to base stake ($${p.stake.toFixed(2)}).`
+                );
+              }
+              delete deferredSmcReentryRef.current[targetSymbolCase1];
+              checkTakeProfitAndStopLoss(case1Snapshot);
+              notifyOfficialSettlementDone(targetSymbolCase1);
+              return;
+            }
+
+            const isPauseActiveCase1 = p.pauseTradeEnabled !== false;
+            const pauseLimitCase1 = Math.max(1, p.pauseLossThreshold ?? 2);
+            const shouldPauseSymCase1 = isPauseActiveCase1 && symPhaseLossCount >= pauseLimitCase1;
+
+            const granSecCase1 = Math.max(60, candleGranularityRef.current || 60);
+            const nowSecCase1 = Math.floor(Date.now() / 1000);
+            const secondInCandleCase1 = nowSecCase1 % granSecCase1;
+            const wallCandleEpochCase1 = nowSecCase1 - secondInCandleCase1;
+            const lossSymCandlesCase1 = targetSymbolCase1 === p.symbol ? candlesRef.current : marketCandlesRef.current[targetSymbolCase1];
+            const latestCandleEpochCase1 = lossSymCandlesCase1 && lossSymCandlesCase1.length > 0
+              ? lossSymCandlesCase1[lossSymCandlesCase1.length - 1].epoch
+              : wallCandleEpochCase1;
+            const effectiveSettleEpochCase1 = Math.max(latestCandleEpochCase1, wallCandleEpochCase1);
+            const nextFreshEpochCase1 = secondInCandleCase1 <= 5 ? effectiveSettleEpochCase1 : effectiveSettleEpochCase1 + granSecCase1;
+
+            if (shouldPauseSymCase1) {
+              marketMinNextSignalCandleEpochRef.current[targetSymbolCase1] = nextFreshEpochCase1;
+              marketPendingBreaksRef.current[targetSymbolCase1] = null;
+              if (targetSymbolCase1 === p.symbol) pendingStructureBreakRef.current = null;
+              const symSmc = targetSymbolCase1 === p.symbol ? latestSmcResultRef.current : marketSmcRef.current[targetSymbolCase1];
+              if (symSmc?.structures) {
+                symSmc.structures.forEach((s) => {
+                  if (s.breakTime < nextFreshEpochCase1) tradedStructureIdsRef.current.add(s.id);
+                });
+              }
+              const symQuote =
+                targetSymbolCase1 === p.symbol && ticksRef.current.length > 0
+                  ? ticksRef.current[ticksRef.current.length - 1].quote
+                  : marketTicksRef.current[targetSymbolCase1]?.quote;
+              if (symSmc && symQuote !== undefined && symQuote !== null) {
+                if (symSmc.activeSwingHigh && symQuote >= symSmc.activeSwingHigh.price) {
+                  tradedStructureIdsRef.current.add(`${targetSymbolCase1}-swing-high-${symSmc.activeSwingHigh.time}-${symSmc.activeSwingHigh.price.toFixed(4)}`);
+                  tradedStructureIdsRef.current.add(`live-break-high-${targetSymbolCase1}-${symSmc.activeSwingHigh.time}-${symSmc.activeSwingHigh.price.toFixed(4)}`);
+                }
+                if (symSmc.activeSwingLow && symQuote <= symSmc.activeSwingLow.price) {
+                  tradedStructureIdsRef.current.add(`${targetSymbolCase1}-swing-low-${symSmc.activeSwingLow.time}-${symSmc.activeSwingLow.price.toFixed(4)}`);
+                  tradedStructureIdsRef.current.add(`live-break-low-${targetSymbolCase1}-${symSmc.activeSwingLow.time}-${symSmc.activeSwingLow.price.toFixed(4)}`);
+                }
+              }
+            } else {
+              marketMinNextSignalCandleEpochRef.current[targetSymbolCase1] = 0;
+            }
+
+            const updatedTargetM: MarketMartingaleState = {
+              ...prevM,
+              symbol: targetSymbolCase1,
+              currentMartingaleStep: symNextStep,
+              accumulatedLoss: symAccumulatedLoss,
+              cycleLossCount: shouldPauseSymCase1 ? 0 : (isPauseActiveCase1 ? symPhaseLossCount : 0),
+              isPausedAwaitingSignal: shouldPauseSymCase1,
+              lastLossStake: lossStake,
+              updatedAt: Date.now(),
+            };
+            marketMartingaleStatesRef.current[targetSymbolCase1] = updatedTargetM;
+            setMarketMartingaleStates((prev) => {
+              const updated = { ...prev, [targetSymbolCase1]: updatedTargetM };
+              autoRecoveryStorage.saveMarketMartingaleStates(updated);
+              return updated;
+            });
+
+            const payoutRate = (p.autoMartingalePayoutPercent || 83) / 100;
+            const nextRecoveryStake = Math.max(
+              Math.ceil((symAccumulatedLoss / payoutRate) * 100) / 100,
+              calculateCurrentStake(symNextStep, symAccumulatedLoss, targetSymbolCase1)
+            );
+            const newCorrectedItem: CorrectedLossItem = {
+              id: `corrected-${contractId}-${Date.now()}`,
+              contractId,
+              symbol: targetSymbolCase1,
+              symbolName: symNameCase1,
+              lossAmount: symAccumulatedLoss,
+              entryBarrier: finishedTrade.entryBarrier,
+              exitBarrier: finishedTrade.exitBarrier,
+              localSettledOutcome: 'won',
+              derivConfirmedOutcome: 'lost',
+              timestamp: Date.now(),
+              status: 'pending_recovery',
+              recoveryStep: symNextStep,
+              recoveryStake: nextRecoveryStake,
+            };
+            setCorrectedLossItems((prev) => {
+              const filtered = prev.filter((item) => item.contractId !== contractId);
+              const updated = [newCorrectedItem, ...filtered];
+              autoRecoveryStorage.saveCorrectedLossItems(updated);
+              correctedLossItemsRef.current = updated;
+              return updated;
+            });
+
+            setBotStatusMessage(
+              `[Deriv Official Correction | ${mDefCase1?.shortName || targetSymbolCase1}]: Contract #${contractId} confirmed as LOSS by Deriv. Independent Martingale Step ${symNextStep} ($${nextRecoveryStake.toFixed(2)}) armed for ${mDefCase1?.shortName || targetSymbolCase1}!`
+            );
+            const stoppedIndivCase1 = checkTakeProfitAndStopLoss(case1Snapshot);
+            if (!stoppedIndivCase1 && !shouldPauseSymCase1 && selectedStrategyRef.current.id === 'smc_structure_confluence') {
+              deferredSmcReentryRef.current[targetSymbolCase1] = {
+                direction: (finishedTrade.contractType === 'PUT' ? 'PUT' : 'CALL') as 'CALL' | 'PUT',
+                symbolName: symNameCase1,
+                createdAt: Date.now(),
+              };
+            } else {
+              delete deferredSmcReentryRef.current[targetSymbolCase1];
+            }
+            notifyOfficialSettlementDone(targetSymbolCase1);
+            return;
+          }
+
           const { totalLoss: cycleLossTotal, consecutiveCount } = calculateConsecutiveCycleLoss(
             recordsToScan,
             contractId
           );
-          const savedPreWin = preWinPhaseStateRef.current.get(contractId);
           const allConsecCount = calculateConsecutiveLossesAll(recordsToScan, contractId);
           const case1PhaseLossCount = savedPreWin
             ? savedPreWin.cycleLossCount + 1
@@ -3273,6 +3520,42 @@ export default function App() {
           const inFlightTrade = activeTradeRef.current;
           const savedPreLoss = preLossPhaseStateRef.current.get(contractId);
 
+          if (individualMultiMarketEnabledRef.current && !p.inInterModeEnabled) {
+            const symCase2 = finishedTrade.symbol || p.symbol;
+            const mDefCase2 = VOLATILITY_MARKETS.find((m) => m.symbol === symCase2);
+            const inFlightForSym = activeTradesRef.current.get(symCase2);
+            const resetMState: MarketMartingaleState = {
+              symbol: symCase2,
+              currentMartingaleStep: 0,
+              accumulatedLoss: 0,
+              cycleLossCount: 0,
+              isPausedAwaitingSignal: false,
+              lastLossStake: undefined,
+              updatedAt: Date.now(),
+            };
+            marketMartingaleStatesRef.current[symCase2] = resetMState;
+            setMarketMartingaleStates((prev) => {
+              const updated = { ...prev, [symCase2]: resetMState };
+              autoRecoveryStorage.saveMarketMartingaleStates(updated);
+              return updated;
+            });
+            marketPendingBreaksRef.current[symCase2] = null;
+            if (symCase2 === p.symbol) pendingStructureBreakRef.current = null;
+            setCorrectedLossItems((prev) => {
+              const updated = prev.filter((item) => item.symbol !== symCase2);
+              autoRecoveryStorage.saveCorrectedLossItems(updated);
+              correctedLossItemsRef.current = updated;
+              return updated;
+            });
+            setBotStatusMessage(
+              `[Deriv Official Confirmation | ${mDefCase2?.shortName || symCase2}]: Contract #${contractId} confirmed WON! (+$${positiveProfit.toFixed(2)}).${inFlightForSym ? ' In-flight trade isolated; ' : ' '}Independent Martingale for ${mDefCase2?.shortName || symCase2} reset to base ($${p.stake.toFixed(2)}).`
+            );
+            delete deferredSmcReentryRef.current[symCase2];
+            checkTakeProfitAndStopLoss(case2Snapshot);
+            notifyOfficialSettlementDone(symCase2);
+            return;
+          }
+
           if (p.inInterModeEnabled && !isTradeRecordVirtual(finishedTrade) && savedPreLoss) {
             const restoredMode = savedPreLoss.currentMode || 0;
             if (restoredMode >= 1) {
@@ -3766,13 +4049,19 @@ export default function App() {
         }
       }
       const remainingActiveTrades = Array.from(activeTradesRef.current.values());
-      setActiveTrades(remainingActiveTrades);
+      setActiveTrades((prev) => {
+        const next = prev.filter((t) => Number(t.contractId) !== contractId);
+        autoRecoveryStorage.saveActiveTrades(next);
+        return next;
+      });
       activeTradeRef.current = remainingActiveTrades.length > 0 ? remainingActiveTrades[0] : null;
 
-      if (remainingActiveTrades.length === 0) {
+      if (remainingActiveTrades.length === 0 && executingMarketsRef.current.size === 0) {
         setIsTradePending(false);
         isTradePendingRef.current = false;
         isExecutingTradeRef.current = false;
+      }
+      if (remainingActiveTrades.length === 0) {
         autoRecoveryStorage.clearActiveTrade();
       } else {
         autoRecoveryStorage.saveActiveTrade(remainingActiveTrades[0]);
@@ -3896,6 +4185,8 @@ export default function App() {
       const isShiftActiveAtTrade = Boolean(p.virtualShiftEnabled) && isInVirtualShiftRef.current && isTradeRecordVirtual(finishedTrade);
 
       if (isSwitchActiveAtTrade || isHookActiveAtTrade || isShiftActiveAtTrade) {
+        const isIndivV = individualMultiMarketEnabledRef.current && !p.inInterModeEnabled;
+        const tradeSymbolV = finishedTrade.symbol || p.symbol;
         if (isWon) {
           // Virtual Hook / Switch / Shift WON!
           if (isSwitchActiveAtTrade) {
@@ -3909,8 +4200,8 @@ export default function App() {
             isInVirtualSwitchRef.current = false;
             isInVirtualHookRef.current = false;
             isInVirtualShiftRef.current = false;
-            const nextRealStake = calculateCurrentStake();
-            const curStep = currentMartingaleStepRef.current;
+            const nextRealStake = isIndivV ? calculateCurrentStake(undefined, undefined, tradeSymbolV) : calculateCurrentStake();
+            const curStep = isIndivV ? (marketMartingaleStatesRef.current[tradeSymbolV]?.currentMartingaleStep || 0) : currentMartingaleStepRef.current;
             setBotStatusMessage(
               `[Virtual Switch WON]: Virtual trade #${contractId} WON! (+$${simProfit.toFixed(2)} [Simulated]). Returning to REAL account! Next trade will execute on REAL account (${curStep > 0 ? `Recovery Step ${curStep}` : 'Base Stake'} → $${nextRealStake.toFixed(2)}). Box ${curBox} Real Profit: +$${currentStageProfit.toFixed(2)} / +$${targetTp.toFixed(2)}.`
             );
@@ -3920,8 +4211,8 @@ export default function App() {
             isInVirtualHookRef.current = false;
             isInVirtualSwitchRef.current = false;
             isInVirtualShiftRef.current = false;
-            const nextRealStake = calculateCurrentStake();
-            const curStep = currentMartingaleStepRef.current;
+            const nextRealStake = isIndivV ? calculateCurrentStake(undefined, undefined, tradeSymbolV) : calculateCurrentStake();
+            const curStep = isIndivV ? (marketMartingaleStatesRef.current[tradeSymbolV]?.currentMartingaleStep || 0) : currentMartingaleStepRef.current;
             setBotStatusMessage(
               `[Virtual Hook WON!]: Virtual trade #${contractId} WON! (+$${finalizedProfit.toFixed(2)} [Simulated]). Switching back to REAL ACCOUNT! Next trade will execute on REAL account with Martingale recovery (${curStep > 0 ? `Step ${curStep}` : 'Base Stake'} → $${nextRealStake.toFixed(2)}).`
             );
@@ -3929,8 +4220,8 @@ export default function App() {
 
           if (isShiftActiveAtTrade && !isSwitchActiveAtTrade && !isHookActiveAtTrade) {
             isInVirtualShiftRef.current = false;
-            const nextRealStake = calculateCurrentStake();
-            const curStep = currentMartingaleStepRef.current;
+            const nextRealStake = isIndivV ? calculateCurrentStake(undefined, undefined, tradeSymbolV) : calculateCurrentStake();
+            const curStep = isIndivV ? (marketMartingaleStatesRef.current[tradeSymbolV]?.currentMartingaleStep || 0) : currentMartingaleStepRef.current;
             const curMode = currentModeRef.current;
             const armedDesc = p.inInterModeEnabled && curMode >= 1
               ? `Mode ${curMode}`
@@ -3991,27 +4282,52 @@ export default function App() {
             virtualCountLosses: virtualCountLossesRef.current,
           });
 
-          pendingStructureBreakRef.current = null;
-          marketPendingBreaksRef.current = {};
           const granSecVW = Math.max(60, candleGranularityRef.current || 60);
           const nowSec = Math.floor(Date.now() / 1000);
           const secondInCandle = nowSec % granSecVW;
           const settleCandleEpoch = nowSec - secondInCandle;
-          if (selectedStrategyRef.current.id !== 'continuous_trade') {
-            lastExecutedCandleEpochRef.current = settleCandleEpoch;
-            minNextSignalCandleEpochRef.current = settleCandleEpoch + granSecVW;
+          if (isIndivV) {
+            marketPendingBreaksRef.current[tradeSymbolV] = null;
+            if (tradeSymbolV === p.symbol) pendingStructureBreakRef.current = null;
+            if (marketMartingaleStatesRef.current[tradeSymbolV]) {
+              const updatedM: MarketMartingaleState = {
+                ...marketMartingaleStatesRef.current[tradeSymbolV],
+                cycleLossCount: 0,
+                isPausedAwaitingSignal: false,
+                updatedAt: Date.now(),
+              };
+              marketMartingaleStatesRef.current[tradeSymbolV] = updatedM;
+              setMarketMartingaleStates((prev) => {
+                const next = { ...prev, [tradeSymbolV]: updatedM };
+                autoRecoveryStorage.saveMarketMartingaleStates(next);
+                return next;
+              });
+            }
+            if (selectedStrategyRef.current.id !== 'continuous_trade') {
+              marketLastExecutedCandleEpochRef.current[tradeSymbolV] = settleCandleEpoch;
+              marketMinNextSignalCandleEpochRef.current[tradeSymbolV] = settleCandleEpoch + granSecVW;
+            } else {
+              marketMinNextSignalCandleEpochRef.current[tradeSymbolV] = 0;
+            }
           } else {
-            minNextSignalCandleEpochRef.current = 0;
+            pendingStructureBreakRef.current = null;
+            marketPendingBreaksRef.current = {};
+            if (selectedStrategyRef.current.id !== 'continuous_trade') {
+              lastExecutedCandleEpochRef.current = settleCandleEpoch;
+              minNextSignalCandleEpochRef.current = settleCandleEpoch + granSecVW;
+            } else {
+              minNextSignalCandleEpochRef.current = 0;
+            }
           }
           return;
         } else {
           // Virtual Hook / Switch / Shift trade LOST
           const isPauseActiveV = p.pauseTradeEnabled !== false;
           const pauseLimitV = Math.max(1, p.pauseLossThreshold ?? 2);
-          const nextPhaseLossV = cycleLossCountRef.current + 1;
+          const prevMV = isIndivV ? marketMartingaleStatesRef.current[tradeSymbolV] : null;
+          const nextPhaseLossV = (isIndivV ? (prevMV?.cycleLossCount || 0) : cycleLossCountRef.current) + 1;
           const shouldPauseV = isPauseActiveV && nextPhaseLossV >= pauseLimitV;
 
-          const tradeSymbolV = finishedTrade.symbol || p.symbol;
           const granSecV = Math.max(60, candleGranularityRef.current || 60);
           const nowSec = Math.floor(Date.now() / 1000);
           const secondInCandle = nowSec % granSecV;
@@ -4023,7 +4339,29 @@ export default function App() {
           const effectiveSettleEpoch = Math.max(latestCandleEpochV, wallCandleEpoch);
           const nextFreshEpoch = secondInCandle <= 5 ? effectiveSettleEpoch : effectiveSettleEpoch + granSecV;
 
-          if (shouldPauseV) {
+          if (isIndivV) {
+            const updatedMV: MarketMartingaleState = {
+              symbol: tradeSymbolV,
+              currentMartingaleStep: prevMV?.currentMartingaleStep || 0,
+              accumulatedLoss: prevMV?.accumulatedLoss || 0,
+              cycleLossCount: shouldPauseV ? 0 : (isPauseActiveV ? nextPhaseLossV : 0),
+              isPausedAwaitingSignal: shouldPauseV,
+              lastTradeDirection: (finishedTrade.contractType === 'PUT' ? 'PUT' : 'CALL') as 'CALL' | 'PUT',
+              updatedAt: Date.now(),
+            };
+            marketMartingaleStatesRef.current[tradeSymbolV] = updatedMV;
+            setMarketMartingaleStates((prev) => {
+              const next = { ...prev, [tradeSymbolV]: updatedMV };
+              autoRecoveryStorage.saveMarketMartingaleStates(next);
+              return next;
+            });
+            setRecoveryLockedMarket(null);
+            recoveryLockedMarketRef.current = null;
+            setIsPausedAwaitingSignal(false);
+            isPausedAwaitingSignalRef.current = false;
+            setCycleLossCount(0);
+            cycleLossCountRef.current = 0;
+          } else if (shouldPauseV) {
             const nextPhaseV = (currentPhaseRef.current || 1) + 1;
             setCurrentPhase(nextPhaseV);
             currentPhaseRef.current = nextPhaseV;
@@ -4107,21 +4445,29 @@ export default function App() {
             virtualCountLosses: virtualCountLossesRef.current,
           });
 
-          pendingStructureBreakRef.current = null;
-          marketPendingBreaksRef.current = {};
+          if (isIndivV) {
+            marketPendingBreaksRef.current[tradeSymbolV] = null;
+            if (tradeSymbolV === p.symbol) pendingStructureBreakRef.current = null;
+          } else {
+            pendingStructureBreakRef.current = null;
+            marketPendingBreaksRef.current = {};
+          }
           if (selectedStrategyRef.current.id !== 'continuous_trade') {
-            lastExecutedCandleEpochRef.current = secondInCandle > 5 ? effectiveSettleEpoch : effectiveSettleEpoch - granSecV;
+            if (!isIndivV) {
+              lastExecutedCandleEpochRef.current = secondInCandle > 5 ? effectiveSettleEpoch : effectiveSettleEpoch - granSecV;
+            }
             marketLastExecutedCandleEpochRef.current[tradeSymbolV] = secondInCandle > 5 ? effectiveSettleEpoch : effectiveSettleEpoch - granSecV;
             if (shouldPauseV) {
-              minNextSignalCandleEpochRef.current = nextFreshEpoch;
+              if (!isIndivV) minNextSignalCandleEpochRef.current = nextFreshEpoch;
               marketMinNextSignalCandleEpochRef.current[tradeSymbolV] = nextFreshEpoch;
-              if (latestSmcResultRef.current?.structures) {
+              if (!isIndivV && latestSmcResultRef.current?.structures) {
                 latestSmcResultRef.current.structures.forEach((s) => {
                   if (s.breakTime < nextFreshEpoch) tradedStructureIdsRef.current.add(s.id);
                 });
               }
-              Object.keys(marketSmcRef.current).forEach((sym) => {
-                const smc = marketSmcRef.current[sym];
+              const smcKeysToMark = isIndivV ? [tradeSymbolV] : Object.keys(marketSmcRef.current);
+              smcKeysToMark.forEach((sym) => {
+                const smc = sym === p.symbol ? (latestSmcResultRef.current || marketSmcRef.current[sym]) : marketSmcRef.current[sym];
                 if (smc?.structures) {
                   smc.structures.forEach((s) => {
                     if (s.breakTime < nextFreshEpoch) tradedStructureIdsRef.current.add(s.id);
@@ -4129,29 +4475,39 @@ export default function App() {
                 }
               });
             } else {
-              minNextSignalCandleEpochRef.current = 0;
+              if (!isIndivV) minNextSignalCandleEpochRef.current = 0;
               marketMinNextSignalCandleEpochRef.current[tradeSymbolV] = 0;
-              if ((secondInCandle >= (granSecV - 2) || secondInCandle <= 3) && isShiftActiveAtTrade && !isSwitchActiveAtTrade && !isHookActiveAtTrade && isAutoTradingRef.current && !isPausedAwaitingSignalRef.current) {
+              const isPausedTargetV = isIndivV
+                ? Boolean(marketMartingaleStatesRef.current[tradeSymbolV]?.isPausedAwaitingSignal)
+                : Boolean(isPausedAwaitingSignalRef.current);
+              if ((secondInCandle >= (granSecV - 2) || secondInCandle <= 3) && isShiftActiveAtTrade && !isSwitchActiveAtTrade && !isHookActiveAtTrade && isAutoTradingRef.current && !isPausedTargetV) {
                 // Immediately execute next Virtual Shift trade at candle close trigger if Post-Martingale did NOT pause!
                 const tradeDirV = (finishedTrade.contractType === 'PUT' ? 'PUT' : 'CALL') as 'CALL' | 'PUT';
                 pending59sReentryMarketsRef.current.add(tradeSymbolV);
                 bgSetTimeout(() => {
                   pending59sReentryMarketsRef.current.delete(tradeSymbolV);
-                  if (!isAutoTradingRef.current || selectedStrategyRef.current.id !== 'smc_structure_confluence' || isPausedAwaitingSignalRef.current) return;
+                  const stillPaused = isIndivV
+                    ? Boolean(marketMartingaleStatesRef.current[tradeSymbolV]?.isPausedAwaitingSignal)
+                    : Boolean(isPausedAwaitingSignalRef.current);
+                  if (!isAutoTradingRef.current || selectedStrategyRef.current.id !== 'smc_structure_confluence' || stillPaused) return;
                   if (checkTakeProfitAndStopLoss(tradeRecordsRef.current)) return;
-                  if (activeTradeRef.current || activeTradesRef.current.size > 0 || isExecutingTradeRef.current || isTradePendingRef.current) return;
+                  if (isIndivV) {
+                    if (activeTradesRef.current.has(tradeSymbolV) || executingMarketsRef.current.has(tradeSymbolV)) return;
+                  } else {
+                    if (activeTradeRef.current || activeTradesRef.current.size > 0 || isExecutingTradeRef.current || isTradePendingRef.current) return;
+                  }
                   marketPendingBreaksRef.current[tradeSymbolV] = null;
                   if (tradeSymbolV === paramsRef.current.symbol) pendingStructureBreakRef.current = null;
                   const curSec = Math.floor(Date.now() / 1000);
                   const curGran = Math.max(60, candleGranularityRef.current || 60);
                   const curRem = curSec % curGran;
                   const wallEpoch = curRem <= 3 ? (curSec - curRem - curGran) : (curSec - curRem);
-                  lastExecutedCandleEpochRef.current = wallEpoch;
+                  if (!isIndivV) lastExecutedCandleEpochRef.current = wallEpoch;
                   marketLastExecutedCandleEpochRef.current[tradeSymbolV] = wallEpoch;
                   const smcNow = tradeSymbolV === paramsRef.current.symbol ? latestSmcResultRef.current : marketSmcRef.current[tradeSymbolV];
                   const trendDir = smcNow?.currentTrend === 'BEARISH' ? 'PUT' : (smcNow?.currentTrend === 'BULLISH' ? 'CALL' : null);
                   const chosenType: 'CALL' | 'PUT' = trendDir || tradeDirV || lastTradeDirectionRef.current || 'CALL';
-                  const nextStakeNow = calculateCurrentStake();
+                  const nextStakeNow = isIndivV ? calculateCurrentStake(undefined, undefined, tradeSymbolV) : calculateCurrentStake();
                   const mDefV = VOLATILITY_MARKETS.find((m) => m.symbol === tradeSymbolV);
                   const targetDef = mDefV || { name: finishedTrade.symbolName || tradeSymbolV, shortName: tradeSymbolV };
                   setBotStatusMessage(
@@ -4162,7 +4518,7 @@ export default function App() {
               }
             }
           } else {
-            minNextSignalCandleEpochRef.current = shouldPauseV ? nextFreshEpoch : 0;
+            if (!isIndivV) minNextSignalCandleEpochRef.current = shouldPauseV ? nextFreshEpoch : 0;
             marketMinNextSignalCandleEpochRef.current[tradeSymbolV] = shouldPauseV ? nextFreshEpoch : 0;
           }
           return;
@@ -4171,7 +4527,9 @@ export default function App() {
 
       // 2. Standard Martingale & Post-Martingale Settlement (Runs for both Virtual Count and Real Trades)
       if (isWon) {
-        // Snapshot pre-win Post-Martingale / Virtual Count / In-Inter-Mode / Virtual Shift state in case Deriv later corrects this win to LOSS (CASE 1)
+        const isIndivWin = individualMultiMarketEnabledRef.current && !p.inInterModeEnabled;
+        const winSymSnap = finishedTrade.symbol || p.symbol;
+        // Snapshot pre-win Post-Martingale / Virtual Count / In-Inter-Mode / Virtual Shift / Per-Market state in case Deriv later corrects this win to LOSS (CASE 1)
         preWinPhaseStateRef.current.set(contractId, {
           cycleLossCount: cycleLossCountRef.current,
           currentPhase: currentPhaseRef.current || 1,
@@ -4188,6 +4546,9 @@ export default function App() {
           isInVirtualShift: isInVirtualShiftRef.current,
           virtualShiftRealLosses: virtualShiftRealLossesRef.current,
           virtualShiftLossCount: virtualShiftLossCountRef.current,
+          marketState: isIndivWin && marketMartingaleStatesRef.current[winSymSnap]
+            ? { ...marketMartingaleStatesRef.current[winSymSnap] }
+            : undefined,
         });
         if (preWinPhaseStateRef.current.size > 50) {
           const oldestKey = preWinPhaseStateRef.current.keys().next().value;
@@ -4277,6 +4638,99 @@ export default function App() {
           }
         }
 
+        if (isIndivWin) {
+          // INDIVIDUAL MULTI-MARKET WIN:
+          // Reset ONLY this winning market's independent Martingale, corrected items, pending breakouts & swing IDs.
+          // Never wipe other markets' active Martingale streaks, pending breakouts, or structures!
+          const winSymbol = winSymSnap;
+          const mDef = VOLATILITY_MARKETS.find((m) => m.symbol === winSymbol);
+
+          const resetMState: MarketMartingaleState = {
+            symbol: winSymbol,
+            currentMartingaleStep: 0,
+            accumulatedLoss: 0,
+            cycleLossCount: 0,
+            isPausedAwaitingSignal: false,
+            currentPhase: 1,
+            lastTradeDirection: (finishedTrade.contractType === 'PUT' ? 'PUT' : 'CALL') as 'CALL' | 'PUT',
+            lastLossStake: undefined,
+            updatedAt: Date.now(),
+          };
+          marketMartingaleStatesRef.current[winSymbol] = resetMState;
+          setMarketMartingaleStates((prev) => {
+            const updated = { ...prev, [winSymbol]: resetMState };
+            autoRecoveryStorage.saveMarketMartingaleStates(updated);
+            return updated;
+          });
+
+          // Clear corrected loss items ONLY for this winning market
+          setCorrectedLossItems((prev) => {
+            const updated = prev.filter((item) => item.symbol !== winSymbol);
+            autoRecoveryStorage.saveCorrectedLossItems(updated);
+            correctedLossItemsRef.current = updated;
+            return updated;
+          });
+
+          marketPendingBreaksRef.current[winSymbol] = null;
+          if (winSymbol === p.symbol) pendingStructureBreakRef.current = null;
+          delete deferredSmcReentryRef.current[winSymbol];
+
+          const granSecWinInd = Math.max(60, candleGranularityRef.current || 60);
+          const nowSec = Math.floor(Date.now() / 1000);
+          const secondInCandle = nowSec % granSecWinInd;
+          const winSymCandles = winSymbol === p.symbol ? candlesRef.current : marketCandlesRef.current[winSymbol];
+          const settleCandleEpoch = winSymCandles && winSymCandles.length > 0
+            ? winSymCandles[winSymCandles.length - 1].epoch
+            : (nowSec - secondInCandle);
+          const nextFreshEpoch = secondInCandle <= 5 ? settleCandleEpoch : settleCandleEpoch + granSecWinInd;
+          if (selectedStrategyRef.current.id !== 'continuous_trade') {
+            if (secondInCandle > 5) {
+              marketLastExecutedCandleEpochRef.current[winSymbol] = settleCandleEpoch;
+            }
+            marketMinNextSignalCandleEpochRef.current[winSymbol] = nextFreshEpoch;
+          } else {
+            marketMinNextSignalCandleEpochRef.current[winSymbol] = 0;
+          }
+
+          const smc = winSymbol === p.symbol
+            ? (latestSmcResultRef.current || marketSmcRef.current[winSymbol])
+            : marketSmcRef.current[winSymbol];
+          if (smc?.structures) {
+            smc.structures.forEach((s) => tradedStructureIdsRef.current.add(s.id));
+          }
+          if (smc?.activeSwingHigh) {
+            tradedStructureIdsRef.current.add(`${winSymbol}-swing-high-${smc.activeSwingHigh.time}-${smc.activeSwingHigh.price.toFixed(4)}`);
+            tradedStructureIdsRef.current.add(`live-break-high-${winSymbol}-${smc.activeSwingHigh.time}-${smc.activeSwingHigh.price.toFixed(4)}`);
+          }
+          if (smc?.activeSwingLow) {
+            tradedStructureIdsRef.current.add(`${winSymbol}-swing-low-${smc.activeSwingLow.time}-${smc.activeSwingLow.price.toFixed(4)}`);
+            tradedStructureIdsRef.current.add(`live-break-low-${winSymbol}-${smc.activeSwingLow.time}-${smc.activeSwingLow.price.toFixed(4)}`);
+          }
+          const cList = winSymbol === p.symbol ? candlesRef.current : marketCandlesRef.current[winSymbol];
+          if (cList && cList.length >= 10) {
+            const calculated = calculateSMC(cList, smcConfigRef.current);
+            calculated.structures.forEach((s) => tradedStructureIdsRef.current.add(s.id));
+          }
+
+          const threshold = Math.max(1, p.virtualCountThreshold ?? 3);
+          const vCountWinInfo = p.virtualCountEnabled
+            ? (isTradeRecordVirtual(finishedTrade)
+                ? ` [Virtual Win (0/${threshold} losses). Stays on Virtual]`
+                : ` [Real Account Won! Switched back to Virtual Count (0/${threshold} losses)]`)
+            : '';
+          const nextMsgAction = selectedStrategyRef.current.id === 'continuous_trade'
+            ? 'Continuing execution on next candle...'
+            : 'Waiting for next valid Break of Structure or CHoCH signal...';
+          setBotStatusMessage(
+            `[${mDef?.shortName || winSymbol} WON (+$${finalizedProfit.toFixed(2)})]: Independent Martingale reset to base ($${p.stake.toFixed(2)}).${vCountWinInfo} ${nextMsgAction}`
+          );
+
+          if (!isVirtualRecord(resolvedFinishedTrade)) {
+            checkTakeProfitAndStopLoss(resolvedSnapshot);
+          }
+          return;
+        }
+
         const currentSeqLossGlobal = Math.max(modeAccumulatedLossRef.current, accumulatedLossRef.current);
         const winProfitForInter = finalizedProfit > 0
           ? finalizedProfit
@@ -4311,57 +4765,7 @@ export default function App() {
         correctedLossItemsRef.current = [];
         setCorrectedLossItems([]);
 
-        // Check if Individual Multi-Market mode is active (yields to In-Mode & Steps when enabled)
-        if (individualMultiMarketEnabledRef.current && !p.inInterModeEnabled) {
-          const sym = finishedTrade.symbol || p.symbol;
-          const mDef = VOLATILITY_MARKETS.find((m) => m.symbol === sym);
-
-          const resetMState: MarketMartingaleState = {
-            symbol: sym,
-            currentMartingaleStep: 0,
-            accumulatedLoss: 0,
-            cycleLossCount: 0,
-            isPausedAwaitingSignal: false,
-            currentPhase: 1,
-            lastTradeDirection: (finishedTrade.contractType === 'PUT' ? 'PUT' : 'CALL') as 'CALL' | 'PUT',
-            lastLossStake: undefined,
-            updatedAt: Date.now(),
-          };
-
-          setMarketMartingaleStates((prev) => {
-            const updated = { ...prev, [sym]: resetMState };
-            marketMartingaleStatesRef.current = updated;
-            autoRecoveryStorage.saveMarketMartingaleStates(updated);
-            return updated;
-          });
-
-          const threshold = Math.max(1, p.virtualCountThreshold ?? 3);
-          const vCountWinInfo = p.virtualCountEnabled
-            ? (isTradeRecordVirtual(finishedTrade)
-                ? ` [Virtual Win (0/${threshold} losses). Stays on Virtual]`
-                : ` [Real Account Won! Switched back to Virtual Count (0/${threshold} losses)]`)
-            : '';
-          setBotStatusMessage(
-            `[${mDef?.shortName || sym} WON]: Trade #${contractId} WON! (+$${finalizedProfit.toFixed(2)}). Independent Martingale for ${mDef?.shortName || sym} reset to base ($${p.stake.toFixed(2)}).${vCountWinInfo} Waiting for next signal...`
-          );
-
-          autoRecoveryStorage.saveMartingaleState({
-            currentMartingaleStep: 0,
-            cycleLossCount: 0,
-            isPausedAwaitingSignal: false,
-            recoveryLockedMarket: null,
-            startingBalance: startingBalanceRef.current,
-            accumulatedLoss: 0,
-            currentPhase: 1,
-            currentMode: 0,
-            inModeLossCount: 0,
-            modeFirstStake: 0,
-            modeAccumulatedLoss: 0,
-            isInVirtualCount: p.virtualCountEnabled ? true : isInVirtualCountRef.current,
-            virtualCountLosses: 0,
-            realConsecutiveLosses: 0,
-          });
-        } else if (p.inInterModeEnabled) {
+        if (p.inInterModeEnabled) {
           const mode = currentModeRef.current;
           const winProfit = winProfitForInter;
           const currentSeqLoss = currentSeqLossGlobal;
@@ -4546,65 +4950,6 @@ export default function App() {
             `Trade #${contractId} WON! (+$${finalizedProfit.toFixed(2)}). ${recoveryCycleInfo} complete! Stake reset to base ($${p.stake.toFixed(2)}).${vCountWinInfo} ${nextActionMsg}`
           );
         }
-
-        const winSymbol = finishedTrade.symbol || p.symbol;
-        if (individualMultiMarketEnabledRef.current && !p.inInterModeEnabled) {
-          // Reset this individual market's Martingale state completely!
-          const resetMState: MarketMartingaleState = {
-            symbol: winSymbol,
-            currentMartingaleStep: 0,
-            accumulatedLoss: 0,
-            cycleLossCount: 0,
-            isPausedAwaitingSignal: false,
-            lastLossStake: undefined,
-            updatedAt: Date.now(),
-          };
-          setMarketMartingaleStates((prev) => {
-            const updated = { ...prev, [winSymbol]: resetMState };
-            marketMartingaleStatesRef.current = updated;
-            autoRecoveryStorage.saveMarketMartingaleStates(updated);
-            return updated;
-          });
-
-          marketPendingBreaksRef.current[winSymbol] = null;
-          if (winSymbol === paramsRef.current.symbol) pendingStructureBreakRef.current = null;
-          const granSecWinInd = Math.max(60, candleGranularityRef.current || 60);
-          const nowSec = Math.floor(Date.now() / 1000);
-          const secondInCandle = nowSec % granSecWinInd;
-          const winSymCandles = winSymbol === p.symbol ? candlesRef.current : marketCandlesRef.current[winSymbol];
-          const settleCandleEpoch = winSymCandles && winSymCandles.length > 0
-            ? winSymCandles[winSymCandles.length - 1].epoch
-            : (nowSec - secondInCandle);
-          const nextFreshEpoch = secondInCandle <= 5 ? settleCandleEpoch : settleCandleEpoch + granSecWinInd;
-          if (secondInCandle > 5) {
-            marketLastExecutedCandleEpochRef.current[winSymbol] = settleCandleEpoch;
-          }
-          marketMinNextSignalCandleEpochRef.current[winSymbol] = selectedStrategyRef.current.id === 'continuous_trade' ? 0 : nextFreshEpoch;
-
-          const smc = marketSmcRef.current[winSymbol] || (winSymbol === p.symbol ? latestSmcResultRef.current : null);
-          if (smc?.structures) {
-            smc.structures.forEach((s) => tradedStructureIdsRef.current.add(s.id));
-          }
-          if (smc?.activeSwingHigh) {
-            tradedStructureIdsRef.current.add(`live-high-${smc.activeSwingHigh.time}-${smc.activeSwingHigh.price.toFixed(4)}`);
-          }
-          if (smc?.activeSwingLow) {
-            tradedStructureIdsRef.current.add(`live-low-${smc.activeSwingLow.time}-${smc.activeSwingLow.price.toFixed(4)}`);
-          }
-          const cList = winSymbol === p.symbol ? candlesRef.current : marketCandlesRef.current[winSymbol];
-          if (cList && cList.length >= 10) {
-            const calculated = calculateSMC(cList, smcConfigRef.current);
-            calculated.structures.forEach((s) => tradedStructureIdsRef.current.add(s.id));
-          }
-
-          const mDef = VOLATILITY_MARKETS.find((m) => m.symbol === winSymbol);
-          setBotStatusMessage(
-            `[${mDef?.shortName || winSymbol} WON! (+$${finalizedProfit.toFixed(2)})]: Recovery complete! Martingale reset to base stake ($${p.stake.toFixed(2)}). Bot stopped trading this market and is awaiting next valid Break of Structure or CHoCH signal...`
-          );
-        } else {
-          // Discard any pending or armed break immediately
-          pendingStructureBreakRef.current = null;
-        }
       } else {
         // VIRTUAL TRADE WON! (Simulated Demo Trade)
         // Virtual trades NEVER cover or recover real account losses!
@@ -4629,6 +4974,62 @@ export default function App() {
           isInModeShiftVirtualRef.current = true;
         }
 
+        const vWinSymbol = finishedTrade.symbol || p.symbol;
+        const isIndivVWin = individualMultiMarketEnabledRef.current && !p.inInterModeEnabled;
+        if (isIndivVWin) {
+          if (marketMartingaleStatesRef.current[vWinSymbol]) {
+            const updatedM: MarketMartingaleState = {
+              ...marketMartingaleStatesRef.current[vWinSymbol],
+              cycleLossCount: 0,
+              isPausedAwaitingSignal: false,
+              updatedAt: Date.now(),
+            };
+            marketMartingaleStatesRef.current[vWinSymbol] = updatedM;
+            setMarketMartingaleStates((prev) => {
+              const next = { ...prev, [vWinSymbol]: updatedM };
+              autoRecoveryStorage.saveMarketMartingaleStates(next);
+              return next;
+            });
+          }
+          const threshold = Math.max(1, p.virtualCountThreshold ?? 3);
+          const vDef = VOLATILITY_MARKETS.find((m) => m.symbol === vWinSymbol);
+          setBotStatusMessage(
+            `[${vDef?.shortName || vWinSymbol} Virtual Win (#${contractId})]: Virtual trade WON (+$0.00 Real Impact). Independent Martingale preserved. Virtual count at 0/${threshold} losses.`
+          );
+          marketPendingBreaksRef.current[vWinSymbol] = null;
+          if (vWinSymbol === p.symbol) pendingStructureBreakRef.current = null;
+          delete deferredSmcReentryRef.current[vWinSymbol];
+          const granSecVWin = Math.max(60, candleGranularityRef.current || 60);
+          const nowSecV = Math.floor(Date.now() / 1000);
+          const secondInCandleV = nowSecV % granSecVWin;
+          const vWinCandles = vWinSymbol === p.symbol ? candlesRef.current : marketCandlesRef.current[vWinSymbol];
+          const settleEpochV = vWinCandles && vWinCandles.length > 0
+            ? vWinCandles[vWinCandles.length - 1].epoch
+            : (nowSecV - secondInCandleV);
+          const nextFreshEpochV = secondInCandleV <= 5 ? settleEpochV : settleEpochV + granSecVWin;
+          if (selectedStrategyRef.current.id !== 'continuous_trade') {
+            if (secondInCandleV > 5) {
+              marketLastExecutedCandleEpochRef.current[vWinSymbol] = settleEpochV;
+            }
+            marketMinNextSignalCandleEpochRef.current[vWinSymbol] = nextFreshEpochV;
+          } else {
+            marketMinNextSignalCandleEpochRef.current[vWinSymbol] = 0;
+          }
+          const smcV = vWinSymbol === p.symbol ? latestSmcResultRef.current : marketSmcRef.current[vWinSymbol];
+          if (smcV?.structures) {
+            smcV.structures.forEach((s) => tradedStructureIdsRef.current.add(s.id));
+          }
+          if (smcV?.activeSwingHigh) {
+            tradedStructureIdsRef.current.add(`${vWinSymbol}-swing-high-${smcV.activeSwingHigh.time}-${smcV.activeSwingHigh.price.toFixed(4)}`);
+            tradedStructureIdsRef.current.add(`live-break-high-${vWinSymbol}-${smcV.activeSwingHigh.time}-${smcV.activeSwingHigh.price.toFixed(4)}`);
+          }
+          if (smcV?.activeSwingLow) {
+            tradedStructureIdsRef.current.add(`${vWinSymbol}-swing-low-${smcV.activeSwingLow.time}-${smcV.activeSwingLow.price.toFixed(4)}`);
+            tradedStructureIdsRef.current.add(`live-break-low-${vWinSymbol}-${smcV.activeSwingLow.time}-${smcV.activeSwingLow.price.toFixed(4)}`);
+          }
+          return;
+        }
+
         setCycleLossCount(0);
         cycleLossCountRef.current = 0;
         setIsPausedAwaitingSignal(false);
@@ -4636,22 +5037,6 @@ export default function App() {
         setRecoveryLockedMarket(null);
         recoveryLockedMarketRef.current = null;
         pausedFromMarketRef.current = null;
-
-        const vWinSymbol = finishedTrade.symbol || p.symbol;
-        if (individualMultiMarketEnabledRef.current && !p.inInterModeEnabled && marketMartingaleStatesRef.current[vWinSymbol]) {
-          const updatedM: MarketMartingaleState = {
-            ...marketMartingaleStatesRef.current[vWinSymbol],
-            cycleLossCount: 0,
-            isPausedAwaitingSignal: false,
-            updatedAt: Date.now(),
-          };
-          marketMartingaleStatesRef.current[vWinSymbol] = updatedM;
-          setMarketMartingaleStates((prev) => {
-            const next = { ...prev, [vWinSymbol]: updatedM };
-            autoRecoveryStorage.saveMarketMartingaleStates(next);
-            return next;
-          });
-        }
 
         const hasRealPendingLoss =
           accumulatedLossRef.current > 0 ||
@@ -4759,6 +5144,8 @@ export default function App() {
     } else {
         // Trade is a loss: Martingale MUST NEVER RESET on a loss!
         const lossStake = Number(finishedTrade.stake);
+        const lossSymSnap = finishedTrade.symbol || p.symbol;
+        const isIndivLossSnap = individualMultiMarketEnabledRef.current && !p.inInterModeEnabled;
 
         // Snapshot pre-loss Mode, Martingale & Virtual Shift state in case Deriv later confirms this trade WON (CASE 2)
         preLossPhaseStateRef.current.set(contractId, {
@@ -4777,6 +5164,9 @@ export default function App() {
           isInVirtualShift: isInVirtualShiftRef.current,
           virtualShiftRealLosses: virtualShiftRealLossesRef.current,
           virtualShiftLossCount: virtualShiftLossCountRef.current,
+          marketState: isIndivLossSnap && marketMartingaleStatesRef.current[lossSymSnap]
+            ? { ...marketMartingaleStatesRef.current[lossSymSnap] }
+            : undefined,
         });
         if (preLossPhaseStateRef.current.size > 50) {
           const oldestKey = preLossPhaseStateRef.current.keys().next().value;
@@ -4970,16 +5360,13 @@ export default function App() {
           if (isPauseActive && nextCycleLossCount >= pauseLimit) {
             isPausedForMarket = true;
             storedCycleCount = 0;
-            const nextPhase = (currentPhaseRef.current || 1) + 1;
-            setCurrentPhase(nextPhase);
-            currentPhaseRef.current = nextPhase;
-            // Completed post-martingale pause limit: unlock and pause to await a NEW signal
+            // Completed post-martingale pause limit ONLY for this market (never lock or pause other markets!)
             setRecoveryLockedMarket(null);
             recoveryLockedMarketRef.current = null;
             setCycleLossCount(0);
             cycleLossCountRef.current = 0;
-            setIsPausedAwaitingSignal(true);
-            isPausedAwaitingSignalRef.current = true;
+            setIsPausedAwaitingSignal(false);
+            isPausedAwaitingSignalRef.current = false;
             if (selectedStrategyRef.current.id !== 'continuous_trade') {
               marketLastExecutedCandleEpochRef.current[tradeSymbol] =
                 secondInCandle > 5 ? effectiveSettleEpoch : effectiveSettleEpoch - granSecInd;
@@ -5010,17 +5397,11 @@ export default function App() {
             }
           } else {
             // Post-martingale in progress (e.g. 1 of 2) OR Post-Martingale disabled:
+            // Strictly independent per market — NEVER set global recoveryLockedMarket or block other markets!
             isPausedForMarket = false;
             storedCycleCount = isPauseActive ? nextCycleLossCount : 0;
-            if (!isVirtualTrade && isPauseActive) {
-              setRecoveryLockedMarket(lockedInfo);
-              recoveryLockedMarketRef.current = lockedInfo;
-            } else {
-              setRecoveryLockedMarket(null);
-              recoveryLockedMarketRef.current = null;
-            }
-            setCycleLossCount(storedCycleCount);
-            cycleLossCountRef.current = storedCycleCount;
+            setRecoveryLockedMarket(null);
+            recoveryLockedMarketRef.current = null;
             setIsPausedAwaitingSignal(false);
             isPausedAwaitingSignalRef.current = false;
             marketMinNextSignalCandleEpochRef.current[tradeSymbol] = 0;
@@ -5046,10 +5427,10 @@ export default function App() {
           });
 
           autoRecoveryStorage.saveMartingaleState({
-            cycleLossCount: cycleLossCountRef.current,
-            isPausedAwaitingSignal: isPausedAwaitingSignalRef.current,
+            cycleLossCount: 0,
+            isPausedAwaitingSignal: false,
             currentPhase: currentPhaseRef.current,
-            recoveryLockedMarket: recoveryLockedMarketRef.current,
+            recoveryLockedMarket: null,
             isInVirtualCount: isInVirtualCountRef.current,
             virtualCountLosses: virtualCountLossesRef.current,
             isInVirtualShift: isInVirtualShiftRef.current,
@@ -6277,15 +6658,17 @@ export default function App() {
         }
       }
       const remainingActive = Array.from(activeTradesRef.current.values());
-      setActiveTrades(remainingActive);
+      setActiveTrades((prev) => {
+        const filtered = prev.filter((t) => !matchesRecord(t));
+        autoRecoveryStorage.saveActiveTrades(filtered);
+        return filtered;
+      });
       activeTradeRef.current = remainingActive.length > 0 ? remainingActive[0] : null;
       if (remainingActive.length === 0) {
         setActiveTradeCountdown(0);
         autoRecoveryStorage.clearActiveTrade();
-        autoRecoveryStorage.saveActiveTrades([]);
       } else {
         autoRecoveryStorage.saveActiveTrade(remainingActive[0]);
-        autoRecoveryStorage.saveActiveTrades(remainingActive);
       }
 
       // Immediately and unconditionally update both tradeRecordsRef and React state setTradeRecords
@@ -6306,9 +6689,11 @@ export default function App() {
       tradeRecordsRef.current = tradeRecordsRef.current.map((t) =>
         matchesRecord(t) ? finishedRecord : t
       );
-      isExecutingTradeRef.current = false;
-      isTradePendingRef.current = false;
-      setIsTradePending(false);
+      if (executingMarketsRef.current.size === 0) {
+        isExecutingTradeRef.current = false;
+        isTradePendingRef.current = false;
+        setIsTradePending(false);
+      }
 
       const shouldAwaitDerivSettlement = Boolean(
         !isVirtual &&
@@ -6596,9 +6981,10 @@ export default function App() {
       const pauseLimitForScan = Math.max(1, paramsRef.current.pauseLossThreshold ?? 2);
       let symbolsToScan: string[] = [];
 
-      // Check if we are currently locked to a market during an active, incomplete Post-Martingale cycle:
-      const activeLockedMarket = recoveryLockedMarketRef.current;
+      // Check if we are currently locked to a market during an active, incomplete Post-Martingale cycle (Global/Single-Market only):
+      const activeLockedMarket = isIndiv ? null : recoveryLockedMarketRef.current;
       const isLockedInPostMartingale = Boolean(
+        !isIndiv &&
         activeLockedMarket &&
         !isPausedAwaitingSignalRef.current
       );
@@ -6834,6 +7220,7 @@ export default function App() {
       // === AT CANDLE 59 SECONDS (secondInCandle >= 59) ===
       // Priority 0a: 59s Execution for Locked Market during active Post-Martingale cycle:
       if (
+        !isIndiv &&
         activeLockedMarket &&
         !isPausedAwaitingSignalRef.current
       ) {
@@ -6939,7 +7326,7 @@ export default function App() {
         if (!deferred) continue;
         delete deferredSmcReentryRef.current[sym];
         if ((Date.now() - deferred.createdAt) >= 90000) continue;
-        if (isPausedAwaitingSignalRef.current) continue;
+        if (!isIndiv && isPausedAwaitingSignalRef.current) continue;
         if (isIndiv && marketMartingaleStatesRef.current[sym]?.isPausedAwaitingSignal) continue;
         if (isTradeRunningOnSymbol(sym)) continue;
         if (isIndiv && marketLastExecutedCandleEpochRef.current[sym] === wallCandleEpoch) continue;
@@ -7273,8 +7660,8 @@ export default function App() {
 
       // Determine active target symbols
       const isMulti = multiMarketEnabledRef.current;
-      const activeLockedMarket = recoveryLockedMarketRef.current;
-      const isLockedInPostMartingale = Boolean(activeLockedMarket && !isPausedAwaitingSignalRef.current);
+      const activeLockedMarket = isIndiv ? null : recoveryLockedMarketRef.current;
+      const isLockedInPostMartingale = Boolean(!isIndiv && activeLockedMarket && !isPausedAwaitingSignalRef.current);
 
       let targetSymbols: string[] = [];
       if (isLockedInPostMartingale && activeLockedMarket) {
@@ -7304,6 +7691,14 @@ export default function App() {
       // Continuous Trade executes strictly at candle close trigger (59s for 1m, 4m 59s for 5m, with 0..3s catch-up if OS sleep delayed while minimized)
       if (secondInCandle < triggerSec && !hasPendingContinuousCandle && !hasMissedPrevContinuousCandle) {
         const secToTrigger = Math.max(0, triggerSec - secondInCandle);
+        if (isIndiv && isMulti) {
+          const openCnt = activeTradesRef.current.size;
+          const maxConcurrent = Math.max(1, paramsRef.current.maxConcurrentTrades || 1);
+          setBotStatusMessage(
+            `[Continuous Trade Individual (${openCnt}/${maxConcurrent} Running) | ${targetSymbols.length} Markets]: Waiting for Candle ${triggerLabel} (in ${formatCandleSecondLabel(secToTrigger)})...`
+          );
+          return;
+        }
         const sym = targetSymbols[0] || paramsRef.current.symbol;
         const mDef = VOLATILITY_MARKETS.find((m) => m.symbol === sym);
         const dir = getLatestChochDirection(sym, smcInput);
@@ -7511,7 +7906,12 @@ export default function App() {
               // Real trade was a loss (or Max Martingale reset): apply user's active Martingale / Virtual feature stake
               if (isAnyCountActiveAfterSettle) {
                 nextStake = p.stake ?? 0.35;
-              } else if (currentMartingaleStepRef.current === 0 && accumulatedLossRef.current === 0) {
+              } else if (
+                (isIndiv && !p.inInterModeEnabled)
+                  ? ((marketMartingaleStatesRef.current[sym]?.currentMartingaleStep ?? 0) === 0 &&
+                     (marketMartingaleStatesRef.current[sym]?.accumulatedLoss ?? 0) === 0)
+                  : (currentMartingaleStepRef.current === 0 && accumulatedLossRef.current === 0)
+              ) {
                 nextStake = p.stake ?? 0.35;
               } else {
                 nextStake = calculateCurrentStake(undefined, undefined, sym);
@@ -7525,11 +7925,15 @@ export default function App() {
           }
         } else {
           // Trade already settled at candle close (or initial start): check most recent completed trade
-          const recentTrade = tradeRecordsRef.current.find(
-            (t) => (t.symbol === sym || !sym) && (t.status === 'won' || t.status === 'lost')
-          ) || tradeRecordsRef.current.find(
-            (t) => (t.status === 'won' || t.status === 'lost')
-          );
+          const recentTrade = isIndiv
+            ? tradeRecordsRef.current.find(
+                (t) => t.symbol === sym && (t.status === 'won' || t.status === 'lost')
+              )
+            : (tradeRecordsRef.current.find(
+                (t) => (t.symbol === sym || !sym) && (t.status === 'won' || t.status === 'lost')
+              ) || tradeRecordsRef.current.find(
+                (t) => (t.status === 'won' || t.status === 'lost')
+              ));
 
           const isRecentVirtual = recentTrade ? (isVirtualSystemActive && isTradeRecordVirtual(recentTrade)) : false;
           const isRecentWon = recentTrade && (recentTrade.status === 'won' || (recentTrade.profit ?? 0) > 0);
@@ -7556,7 +7960,12 @@ export default function App() {
           } else {
             if (isAnyCountActive) {
               nextStake = p.stake ?? 0.35;
-            } else if (currentMartingaleStepRef.current === 0 && accumulatedLossRef.current === 0) {
+            } else if (
+              (isIndiv && !p.inInterModeEnabled)
+                ? ((marketMartingaleStatesRef.current[sym]?.currentMartingaleStep ?? 0) === 0 &&
+                   (marketMartingaleStatesRef.current[sym]?.accumulatedLoss ?? 0) === 0)
+                : (currentMartingaleStepRef.current === 0 && accumulatedLossRef.current === 0)
+            ) {
               nextStake = p.stake ?? 0.35;
             } else {
               nextStake = calculateCurrentStake(undefined, undefined, sym);
@@ -7566,6 +7975,20 @@ export default function App() {
                 ? `[Continuous Trade ${triggerLabel} | ${mDef.shortName}]: Virtual Shift Active (${virtualShiftRealLossesRef.current}/${Math.max(1, p.virtualShiftThreshold ?? 3)} Real Losses). Executing at ${triggerLabel} in Virtual ($${nextStake.toFixed(2)}) until 1 Virtual Win.`
                 : `[Continuous Trade ${triggerLabel} | ${mDef.shortName}]: Settled LOSS (-$${(recentTrade.stake || 0.35).toFixed(2)}). Executing next ${triggerLabel} trade with $${nextStake.toFixed(2)}.`
             );
+          }
+        }
+
+        // Enforce "Trade at a time" limit in Individual Multi-Market mode before placing a new trade
+        if (isIndiv) {
+          const maxConcurrent = Math.max(1, paramsRef.current.maxConcurrentTrades || 1);
+          const busySyms = new Set<string>([
+            ...Array.from(activeTradesRef.current.keys()),
+            ...Array.from(executingMarketsRef.current),
+          ]);
+          busySyms.delete(sym);
+          if (busySyms.size >= maxConcurrent) {
+            delete pendingContinuousCandleRef.current[sym];
+            continue;
           }
         }
 
@@ -7583,17 +8006,21 @@ export default function App() {
         // Mark candle epoch as executed for Continuous Trade
         continuousCandleEpochTradedRef.current[sym] = effectiveCandleEpoch;
         delete pendingContinuousCandleRef.current[sym];
-        lastExecutedCandleEpochRef.current = effectiveCandleEpoch;
+        if (!isIndiv) {
+          lastExecutedCandleEpochRef.current = effectiveCandleEpoch;
+        }
         marketLastExecutedCandleEpochRef.current[sym] = effectiveCandleEpoch;
 
-        // Clear active trade references & flags immediately before executeTrade so no concurrency blockage happens
+        // Clear active trade references for this symbol immediately before executeTrade so no concurrency blockage happens
         activeTradesRef.current.delete(sym);
         if (activeTradeRef.current?.symbol === sym) {
           activeTradeRef.current = null;
         }
-        isExecutingTradeRef.current = false;
-        isTradePendingRef.current = false;
-        setIsTradePending(false);
+        if (executingMarketsRef.current.size === 0) {
+          isExecutingTradeRef.current = false;
+          isTradePendingRef.current = false;
+          setIsTradePending(false);
+        }
 
         // Execute the next continuous trade at 59 seconds
         executeTrade(chosenDirection, nextStake, undefined, sym, mDef.name);
@@ -7760,6 +8187,7 @@ export default function App() {
       const currentActiveTrades = Array.from(activeTradesRef.current.values());
       if (currentActiveTrades.length > 0) {
         let minRemaining = Infinity;
+        let hasRemainingDelta = false;
         for (const openTrade of currentActiveTrades) {
           if (openTrade && openTrade.status === 'open') {
             if (!openTrade.purchaseTime || openTrade.purchaseTime <= 0) {
@@ -7767,6 +8195,10 @@ export default function App() {
             }
             const targetSettleSec = getTradeTargetSettleSec(openTrade);
             const remaining = Math.max(0, targetSettleSec - nowSec);
+            if (openTrade.settleTimeRemaining !== remaining) {
+              openTrade.settleTimeRemaining = remaining;
+              hasRemainingDelta = true;
+            }
             if (remaining < minRemaining) minRemaining = remaining;
 
             if (nowSec >= targetSettleSec) {
@@ -7776,6 +8208,21 @@ export default function App() {
         }
         if (!isPageHidden) {
           setActiveTradeCountdown(minRemaining === Infinity ? 0 : minRemaining);
+          if (hasRemainingDelta) {
+            setActiveTrades((prev) => {
+              let changed = false;
+              const next = prev.map((t) => {
+                if (!t || t.status !== 'open') return t;
+                const liveRem = Math.max(0, getTradeTargetSettleSec(t) - nowSec);
+                if (t.settleTimeRemaining !== liveRem) {
+                  changed = true;
+                  return { ...t, settleTimeRemaining: liveRem };
+                }
+                return t;
+              });
+              return changed ? next : prev;
+            });
+          }
         }
       } else {
         const openTrade = activeTradeRef.current;
@@ -7833,7 +8280,9 @@ export default function App() {
             const armed =
               marketPendingBreaksRef.current[sym] ||
               (sym === paramsRef.current.symbol ? pendingStructureBreakRef.current : null);
-            const isTradedNow = activeTradesRef.current.has(sym) || activeTradeRef.current?.symbol === sym;
+            const isTradedNow =
+              activeTradesRef.current.has(sym) ||
+              (activeTradeRef.current?.symbol === sym && activeTradeRef.current.status === 'open');
             const isSelected = selectedMarketsRef.current.includes(sym);
 
             scanItems[sym] = {
@@ -7923,10 +8372,34 @@ export default function App() {
           } else if (selectedStrategyRef.current.id === 'smc_structure_confluence' && armedPending) {
             const triggerLabel = formatCandleSecondLabel(triggerSec);
             const candleProgress = `${formatCandleSecondLabel(secondInCandle)}/${granSec === 60 ? '60s' : formatCandleSecondLabel(granSec)}`;
+            if (isIndiv && isMulti) {
+              const armedSym = armedPending.symbol || paramsRef.current.symbol;
+              const armedStake = calculateCurrentStake(undefined, undefined, armedSym);
+              const armedStep = marketMartingaleStatesRef.current[armedSym]?.currentMartingaleStep || 0;
+              const openCnt = activeTradesRef.current.size;
+              const maxConcurrent = Math.max(1, paramsRef.current.maxConcurrentTrades || 1);
+              setBotStatusMessage(
+                `[Candle: ${candleProgress} | Individual (${openCnt}/${maxConcurrent} Running) | ${armedPending.symbolName || armedSym}: $${armedStake.toFixed(2)}${
+                  armedStep > 0 ? ` (Step ${armedStep})` : ''
+                }]: ${armedPending.type} (${armedPending.direction.toUpperCase()} @ ${armedPending.level.toFixed(2)}) detected. Waiting for Candle ${triggerLabel} (${formatCandleSecondLabel(Math.max(0, triggerSec - secondInCandle))})...`
+              );
+            } else {
+              setBotStatusMessage(
+                `[${vCountPrefix}Candle: ${candleProgress} | $${currentStake.toFixed(2)}${
+                  step > 0 ? ` (Step ${step})` : ''
+                }${pauseIndicator}]: ${armedPending.type} (${armedPending.direction.toUpperCase()} @ ${armedPending.level.toFixed(2)}) detected on ${armedPending.symbolName || armedPending.symbol}. Waiting for Candle ${triggerLabel} (${formatCandleSecondLabel(Math.max(0, triggerSec - secondInCandle))})...`
+              );
+            }
+          } else if (isIndiv && isMulti) {
+            const triggerLabel = formatCandleSecondLabel(triggerSec);
+            const candleProgress = `${formatCandleSecondLabel(secondInCandle)}/${granSec === 60 ? '60s' : formatCandleSecondLabel(granSec)}`;
+            const openCnt = activeTradesRef.current.size;
+            const maxConcurrent = Math.max(1, paramsRef.current.maxConcurrentTrades || 1);
+            const recoveringCnt = Object.values(marketMartingaleStatesRef.current).filter(
+              (m) => m && m.currentMartingaleStep > 0
+            ).length;
             setBotStatusMessage(
-              `[${vCountPrefix}Candle: ${candleProgress} | $${currentStake.toFixed(2)}${
-                step > 0 ? ` (Step ${step})` : ''
-              }${pauseIndicator}]: ${armedPending.type} (${armedPending.direction.toUpperCase()} @ ${armedPending.level.toFixed(2)}) detected on ${armedPending.symbolName || armedPending.symbol}. Waiting for Candle ${triggerLabel} (${formatCandleSecondLabel(Math.max(0, triggerSec - secondInCandle))})...`
+              `[Candle: ${candleProgress} | Individual Multi-Market (${openCnt}/${maxConcurrent} Running${recoveringCnt > 0 ? ` | ${recoveringCnt} Recovering` : ''})]: Scanning ${activeCount} Volatilities — Independent per-market Martingales (executes at ${triggerLabel})...`
             );
           } else if (isMulti) {
             const triggerLabel = formatCandleSecondLabel(triggerSec);
@@ -10344,6 +10817,14 @@ export default function App() {
       lastExecutedCandleMinuteRef.current = 0;
       lastExecutedCandleEpochRef.current = 0;
       minNextSignalCandleEpochRef.current = 0;
+      marketMinNextSignalCandleEpochRef.current = {};
+      const nextExecEpochs: Record<string, number> = {};
+      for (const openSym of activeTradesRef.current.keys()) {
+        if (marketLastExecutedCandleEpochRef.current[openSym]) {
+          nextExecEpochs[openSym] = marketLastExecutedCandleEpochRef.current[openSym];
+        }
+      }
+      marketLastExecutedCandleEpochRef.current = nextExecEpochs;
       continuousCandleEpochTradedRef.current = {};
       isExecutingTradeRef.current = false;
       isTradePendingRef.current = false;
@@ -10441,9 +10922,11 @@ export default function App() {
         }
 
         setBotStatusMessage(
-          `[Multi-Market Auto-Trader Started | $${currentStake.toFixed(2)}${
-            step > 0 ? ` (Martingale Step ${step})` : ''
-          }]: Scanning ${count} Volatilities for Break of Structure / CHoCH breakouts...`
+          individualMultiMarketEnabledRef.current
+            ? `[Individual Multi-Market Auto-Trader Started | Max ${Math.max(1, paramsRef.current.maxConcurrentTrades || 1)} Concurrent]: Scanning ${count} Volatilities with independent per-market Martingales...`
+            : `[Multi-Market Auto-Trader Started | $${currentStake.toFixed(2)}${
+                step > 0 ? ` (Martingale Step ${step})` : ''
+              }]: Scanning ${count} Volatilities for Break of Structure / CHoCH breakouts...`
         );
       } else if (selectedStrategy.id === 'smc_structure_confluence') {
         const chartSmc = latestSmcResultRef.current;
