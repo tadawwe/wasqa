@@ -3,6 +3,7 @@ import { TradeParameters, TradingStrategy, MultiMarketScanItem, MarketMartingale
 import { TRADING_STRATEGIES } from '../data/strategies';
 import { MultiMarketSection } from './MultiMarketSection';
 import { InInterModeMartingaleSection } from './InInterModeMartingaleSection';
+import { RatioRecoverySection } from './RatioRecoverySection';
 import { VirtualHookSection } from './VirtualHookSection';
 import { VirtualSwitchSection } from './VirtualSwitchSection';
 import { VirtualCountSection } from './VirtualCountSection';
@@ -75,6 +76,12 @@ interface TradingSectionProps {
   marketMartingaleStates?: Record<string, MarketMartingaleState>;
   onResetAllMarketMartingales?: () => void;
   activeTradeSymbols?: string[];
+  ratioLossCount?: number;
+  ratioAccumulatedLoss?: number;
+  isInRatioStepRecovery?: boolean;
+  ratioRecoveryNeedsTriggerWin?: boolean;
+  ratioStepWinStreak?: number;
+  ratioStepStake?: number;
 }
 
 export const TradingSection: React.FC<TradingSectionProps> = ({
@@ -130,6 +137,12 @@ export const TradingSection: React.FC<TradingSectionProps> = ({
   marketMartingaleStates = {},
   onResetAllMarketMartingales,
   activeTradeSymbols = [],
+  ratioLossCount = 0,
+  ratioAccumulatedLoss = 0,
+  isInRatioStepRecovery = false,
+  ratioRecoveryNeedsTriggerWin = false,
+  ratioStepWinStreak = 0,
+  ratioStepStake = 0,
 }) => {
   const [tpInput, setTpInput] = React.useState<string>(() => String(params.takeProfit ?? 10));
   const [slInput, setSlInput] = React.useState<string>(() => String(params.stopLoss ?? 10));
@@ -213,6 +226,28 @@ export const TradingSection: React.FC<TradingSectionProps> = ({
               </div>
               <p className="text-zinc-300 text-[11px] mt-1.5">
                 Continuously executes <strong>{expiryMin}-minute</strong> trades at <strong>59s</strong> based on the latest <strong>Change of Character (CHoCH)</strong>. If bullish CHoCH, the bot continuously buys (Rise/CALL) until a bearish CHoCH occurs, immediately flipping to selling (Fall/PUT). Settles at <strong>{settleLabel}</strong> — continuing with default stake on a win and applying Martingale on a loss.
+              </p>
+            </div>
+          );
+        })()}
+
+        {/* Switch Pattern Strategy Banner */}
+        {selectedStrategy?.id === 'switch_pattern' && (() => {
+          const expiryMin = Math.max(1, Math.round(params.duration || 1));
+          const settleLabel = expiryMin > 1 ? `${expiryMin - 1}m 59s` : '59s';
+          return (
+            <div className="p-3 rounded-xl bg-gradient-to-r from-cyan-950/40 via-zinc-900/90 to-indigo-950/40 border border-cyan-500/40 text-xs shadow-md">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2">
+                  <span className="flex h-2 w-2 rounded-full bg-cyan-400 animate-ping" />
+                  <span className="font-bold text-cyan-300">Switch Pattern Strategy Active</span>
+                  <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-cyan-500/20 text-cyan-300 border border-cyan-500/30">
+                    {expiryMin}-Min Expiry (@ 59s / {settleLabel} Settle)
+                  </span>
+                </div>
+              </div>
+              <p className="text-zinc-300 text-[11px] mt-1.5">
+                Follows live <strong>Bull / Bear candle direction</strong> continuously at candle close. Places <strong>Buy (Rise/CALL)</strong> while candles remain bullish, immediately switching to <strong>Sell (Fall/PUT)</strong> when a bearish candle forms and back to <strong>Buy</strong> on a bullish candle — obeying all active stake, recovery, pause, and virtual parameters.
               </p>
             </div>
           );
@@ -607,6 +642,20 @@ export const TradingSection: React.FC<TradingSectionProps> = ({
           modeShiftVirtualLosses={modeShiftVirtualLosses}
         />
 
+        {/* Ratio Recovery Section */}
+        <RatioRecoverySection
+          params={params}
+          onUpdateParams={onUpdateParams}
+          onResetRatioRecovery={onResetMartingale}
+          ratioLossCount={ratioLossCount}
+          ratioAccumulatedLoss={ratioAccumulatedLoss}
+          isInRatioStepRecovery={isInRatioStepRecovery}
+          ratioRecoveryNeedsTriggerWin={ratioRecoveryNeedsTriggerWin}
+          ratioStepWinStreak={ratioStepWinStreak}
+          ratioStepStake={ratioStepStake}
+          currentCalculatedStake={currentCalculatedStake}
+        />
+
         {/* Virtual Switch and Virtual Count (Side-by-side: Virtual Switch left, Virtual Count opposite) */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 sm:gap-3">
           <VirtualSwitchSection
@@ -649,6 +698,9 @@ export const TradingSection: React.FC<TradingSectionProps> = ({
           marketMartingaleStates={marketMartingaleStates}
           onResetAllMarketMartingales={onResetAllMarketMartingales}
           baseStake={params.stake}
+          ratioRecoveryEnabled={Boolean(params.ratioRecoveryEnabled)}
+          ratioRecoveryCountToSwitch={params.ratioRecoveryCountToSwitch ?? 3}
+          ratioRecoverySteps={params.ratioRecoverySteps ?? 3}
         />
 
         {/* Martingale Status & Actions */}
@@ -678,6 +730,10 @@ export const TradingSection: React.FC<TradingSectionProps> = ({
             ) : params.virtualSwitchEnabled ? (
               <span className="font-mono font-bold px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
                 Virtual Switch (Box {currentVirtualSwitchStage})
+              </span>
+            ) : params.ratioRecoveryEnabled ? (
+              <span className="font-mono font-bold px-2 py-0.5 rounded bg-teal-500/10 text-teal-300 border border-teal-500/30">
+                Ratio Recovery ({isInRatioStepRecovery ? (ratioRecoveryNeedsTriggerWin ? 'Base Wait' : `Step ${ratioStepWinStreak}/${params.ratioRecoverySteps ?? 3}`) : `Count ${ratioLossCount}/${params.ratioRecoveryCountToSwitch ?? 3}`})
               </span>
             ) : params.inInterModeEnabled ? (
               <span className="font-mono font-bold px-2 py-0.5 rounded bg-cyan-500/10 text-cyan-300 border border-cyan-500/30">
@@ -714,6 +770,21 @@ export const TradingSection: React.FC<TradingSectionProps> = ({
                 : currentMartingaleStep}
             </span>
 
+            {params.ratioRecoveryEnabled && (
+              <>
+                <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-teal-500/10 text-teal-300 border border-teal-500/30">
+                  Count: {ratioLossCount}/{params.ratioRecoveryCountToSwitch ?? 3}
+                </span>
+                {isInRatioStepRecovery && (
+                  <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/30">
+                    {ratioRecoveryNeedsTriggerWin
+                      ? 'Base Wait (Need 1 Win)'
+                      : `Step Wins: ${ratioStepWinStreak}/${params.ratioRecoverySteps ?? 3}`}
+                  </span>
+                )}
+              </>
+            )}
+
             {params.inInterModeEnabled && currentMode > 0 ? (
               <>
                 <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-cyan-500/10 text-cyan-300 border border-cyan-500/30">
@@ -731,7 +802,7 @@ export const TradingSection: React.FC<TradingSectionProps> = ({
               </span>
             ) : null}
 
-            {params.pauseTradeEnabled !== false && (isPausedAwaitingSignal || cycleLossCount > 0 || currentMartingaleStep > 0 || (accumulatedLoss || 0) > 0 || (params.inInterModeEnabled && (currentMode > 0 || defaultModeLossCount > 0)) || isInVirtualCount || isInModeShiftVirtual || isInVirtualShift) && (
+            {params.pauseTradeEnabled !== false && (isPausedAwaitingSignal || cycleLossCount > 0 || currentMartingaleStep > 0 || (accumulatedLoss || 0) > 0 || (params.ratioRecoveryEnabled && (ratioLossCount > 0 || ratioAccumulatedLoss > 0 || isInRatioStepRecovery)) || (params.inInterModeEnabled && (currentMode > 0 || defaultModeLossCount > 0)) || isInVirtualCount || isInModeShiftVirtual || isInVirtualShift) && (
               <span
                 className={`text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded border ${
                   isPausedAwaitingSignal
@@ -745,7 +816,14 @@ export const TradingSection: React.FC<TradingSectionProps> = ({
               </span>
             )}
 
-            {params.inInterModeEnabled && (modeAccumulatedLoss > 0 || (accumulatedLoss || 0) > 0) ? (
+            {params.ratioRecoveryEnabled && (ratioAccumulatedLoss > 0.01 || (accumulatedLoss || 0) > 0.01) ? (
+              <>
+                <span className="text-zinc-400 ml-1 sm:ml-2">Ratio Loss:</span>
+                <span className="font-mono font-bold text-rose-400 bg-rose-500/10 px-1.5 py-0.5 rounded border border-rose-500/20">
+                  ${Math.max(ratioAccumulatedLoss, accumulatedLoss || 0).toFixed(2)}
+                </span>
+              </>
+            ) : params.inInterModeEnabled && (modeAccumulatedLoss > 0 || (accumulatedLoss || 0) > 0) ? (
               <>
                 <span className="text-zinc-400 ml-1 sm:ml-2">Sequence Loss:</span>
                 <span className="font-mono font-bold text-rose-400 bg-rose-500/10 px-1.5 py-0.5 rounded border border-rose-500/20">

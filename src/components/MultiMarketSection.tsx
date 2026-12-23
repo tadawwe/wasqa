@@ -29,6 +29,9 @@ interface MultiMarketSectionProps {
   marketMartingaleStates?: Record<string, MarketMartingaleState>;
   onResetAllMarketMartingales?: () => void;
   baseStake?: number;
+  ratioRecoveryEnabled?: boolean;
+  ratioRecoveryCountToSwitch?: number;
+  ratioRecoverySteps?: number;
 }
 
 export const MultiMarketSection: React.FC<MultiMarketSectionProps> = ({
@@ -56,6 +59,9 @@ export const MultiMarketSection: React.FC<MultiMarketSectionProps> = ({
   marketMartingaleStates = {},
   onResetAllMarketMartingales,
   baseStake = 1.0,
+  ratioRecoveryEnabled = false,
+  ratioRecoveryCountToSwitch = 3,
+  ratioRecoverySteps = 3,
 }) => {
   // Always load minimized state from autoRecoveryStorage so it survives auto-refresh
   const [internalMaximized, setInternalMaximized] = useState<boolean>(() => {
@@ -481,11 +487,31 @@ export const MultiMarketSection: React.FC<MultiMarketSectionProps> = ({
                   {/* Individual Multi-Market Martingale State Line */}
                   {individualMultiMarketEnabled && isChecked && (
                     <div className="py-1 px-1.5 rounded bg-zinc-900/90 border border-zinc-800/80 flex items-center justify-between text-[10px] font-mono">
-                      <span className="text-zinc-400">Martingale:</span>
+                      <span className="text-zinc-400">{ratioRecoveryEnabled ? 'Ratio:' : 'Martingale:'}</span>
                       {mState && mState.isPausedAwaitingSignal ? (
                         <span className="font-bold text-purple-300 bg-purple-500/20 px-1.5 py-0.2 rounded border border-purple-500/40">
                           Paused (Awaiting Signal)
                         </span>
+                      ) : ratioRecoveryEnabled ? (
+                        mState && mState.isInRatioStepRecovery ? (
+                          mState.ratioRecoveryNeedsTriggerWin ? (
+                            <span className="font-bold text-amber-300 bg-amber-500/20 px-1.5 py-0.2 rounded border border-amber-500/40">
+                              Base Wait (-${(mState.ratioAccumulatedLoss || 0).toFixed(2)})
+                            </span>
+                          ) : (
+                            <span className="font-bold text-emerald-300 bg-emerald-500/20 px-1.5 py-0.2 rounded border border-emerald-500/40">
+                              Step {mState.ratioStepWinStreak || 0}/{ratioRecoverySteps} (${(mState.ratioStepStake || baseStake).toFixed(2)})
+                            </span>
+                          )
+                        ) : mState && (mState.ratioLossCount || 0) > 0 ? (
+                          <span className="font-bold text-teal-300 bg-teal-500/20 px-1.5 py-0.2 rounded border border-teal-500/40">
+                            Count {mState.ratioLossCount}/{ratioRecoveryCountToSwitch} (-${(mState.ratioAccumulatedLoss || 0).toFixed(2)})
+                          </span>
+                        ) : (
+                          <span className="text-emerald-400 font-semibold">
+                            Base (${baseStake.toFixed(2)})
+                          </span>
+                        )
                       ) : mState && mState.currentMartingaleStep > 0 ? (
                         <span className="font-bold text-amber-300 bg-amber-500/20 px-1.5 py-0.2 rounded border border-amber-500/40">
                           Step {mState.currentMartingaleStep} (-${(mState.accumulatedLoss || 0).toFixed(2)})

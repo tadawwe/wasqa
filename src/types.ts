@@ -137,6 +137,9 @@ export interface TradeParameters {
   modesConfig?: InInterModeConfig[]; // 10 modes configuration (Mode 1 to Mode 10)
   inInterModeVirtualCountEnabled?: boolean; // Enable/disable Virtual Count on mode shifts
   inInterModeVirtualCountThreshold?: number; // Consecutive virtual losses required upon mode shift before switching back to real account (default: 2)
+  ratioRecoveryEnabled?: boolean; // Enable/disable Ratio Recovery (non-consecutive base losses -> step recovery)
+  ratioRecoveryCountToSwitch?: number; // Total non-consecutive base-stake losses required to switch to Step Recovery (default: 3)
+  ratioRecoverySteps?: number; // Number of consecutive wins desired to recover accumulated loss (default: 3)
   virtualHookEnabled?: boolean; // Enable/disable Virtual Hook protection
   virtualHookLossThreshold?: number; // Number of consecutive real losses before switching to virtual hook (default: 1)
   virtualHookVirtualStake?: number; // Simulated stake for virtual hook trades (default: 0.35)
@@ -160,6 +163,12 @@ export interface MarketMartingaleState {
   currentPhase?: number;
   lastTradeDirection?: 'CALL' | 'PUT';
   lastLossStake?: number;
+  ratioLossCount?: number;
+  ratioAccumulatedLoss?: number;
+  isInRatioStepRecovery?: boolean;
+  ratioRecoveryNeedsTriggerWin?: boolean;
+  ratioStepWinStreak?: number;
+  ratioStepStake?: number;
   updatedAt?: number;
 }
 

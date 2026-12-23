@@ -132,6 +132,9 @@ export function calculateConsecutiveCycleLoss(
   return { totalLoss, consecutiveCount, lostStakes };
 }
 
+export const isContinuousStyleStrategy = (strategyId?: string): boolean =>
+  strategyId === 'continuous_trade' || strategyId === 'switch_pattern';
+
 /**
  * Counts ALL consecutive losses (both Virtual and Real) from the target trade backwards
  * until a WON trade is reached. Used for Post-Martingale enforcement across all modes.
@@ -176,6 +179,155 @@ function calculateStepFirstStake(totalLoss: number, steps: number, payoutPercent
   const targetProfitPerTrade = Math.max(0, totalLoss) / safeSteps;
   const rawStake = targetProfitPerTrade / safePayoutRate;
   return Math.max(0.35, Math.ceil((rawStake - 1e-9) * 100) / 100);
+}
+
+interface RatioRecoveryStateSnapshot {
+  ratioLossCount: number;
+  ratioAccumulatedLoss: number;
+  isInRatioStepRecovery: boolean;
+  ratioRecoveryNeedsTriggerWin: boolean;
+  ratioStepWinStreak: number;
+  ratioStepStake: number;
+}
+
+function extractMarketRatioState(mState?: Partial<MarketMartingaleState> | null): RatioRecoveryStateSnapshot {
+  return {
+    ratioLossCount: Math.max(0, Math.round(Number(mState?.ratioLossCount ?? 0))),
+    ratioAccumulatedLoss: Math.max(0, Number(Number(mState?.ratioAccumulatedLoss ?? 0).toFixed(2))),
+    isInRatioStepRecovery: Boolean(mState?.isInRatioStepRecovery),
+    ratioRecoveryNeedsTriggerWin: Boolean(mState?.ratioRecoveryNeedsTriggerWin),
+    ratioStepWinStreak: Math.max(0, Math.round(Number(mState?.ratioStepWinStreak ?? 0))),
+    ratioStepStake: Math.max(0, Number(Number(mState?.ratioStepStake ?? 0).toFixed(2))),
+  };
+}
+
+function computeRatioNextStateOnWin(
+  state: RatioRecoveryStateSnapshot,
+  winProfit: number,
+  steps: number,
+  payoutPercent: number
+): {
+  nextState: RatioRecoveryStateSnapshot;
+  transition: 'collecting_stay' | 'trigger_recalc' | 'step_continue' | 'step_completed';
+} {
+  const safeSteps = Math.max(1, Math.round(steps || 3));
+  if (!state.isInRatioStepRecovery) {
+    return {
+      nextState: {
+        ratioLossCount: state.ratioLossCount,
+        ratioAccumulatedLoss: state.ratioAccumulatedLoss,
+        isInRatioStepRecovery: false,
+        ratioRecoveryNeedsTriggerWin: false,
+        ratioStepWinStreak: 0,
+        ratioStepStake: 0,
+      },
+      transition: 'collecting_stay',
+    };
+  }
+
+  if (state.ratioRecoveryNeedsTriggerWin) {
+    const recalcStake = calculateStepFirstStake(state.ratioAccumulatedLoss, safeSteps, payoutPercent);
+    return {
+      nextState: {
+        ratioLossCount: state.ratioLossCount,
+        ratioAccumulatedLoss: state.ratioAccumulatedLoss,
+        isInRatioStepRecovery: true,
+        ratioRecoveryNeedsTriggerWin: false,
+        ratioStepWinStreak: 0,
+        ratioStepStake: recalcStake,
+      },
+      transition: 'trigger_recalc',
+    };
+  }
+
+  const nextStreak = state.ratioStepWinStreak + 1;
+  const remainingLoss = Math.max(0, Number((state.ratioAccumulatedLoss - Math.max(0, winProfit)).toFixed(2)));
+  if (nextStreak >= safeSteps || remainingLoss <= 0.01) {
+    return {
+      nextState: {
+        ratioLossCount: 0,
+        ratioAccumulatedLoss: 0,
+        isInRatioStepRecovery: false,
+        ratioRecoveryNeedsTriggerWin: false,
+        ratioStepWinStreak: 0,
+        ratioStepStake: 0,
+      },
+      transition: 'step_completed',
+    };
+  }
+
+  const activeStake = state.ratioStepStake > 0
+    ? state.ratioStepStake
+    : calculateStepFirstStake(state.ratioAccumulatedLoss, safeSteps, payoutPercent);
+
+  return {
+    nextState: {
+      ratioLossCount: state.ratioLossCount,
+      ratioAccumulatedLoss: remainingLoss,
+      isInRatioStepRecovery: true,
+      ratioRecoveryNeedsTriggerWin: false,
+      ratioStepWinStreak: nextStreak,
+      ratioStepStake: activeStake,
+    },
+    transition: 'step_continue',
+  };
+}
+
+function computeRatioNextStateOnLoss(
+  state: RatioRecoveryStateSnapshot,
+  lossStake: number,
+  countToSwitch: number,
+  steps: number,
+  payoutPercent: number
+): {
+  nextState: RatioRecoveryStateSnapshot;
+  transition: 'collecting_count' | 'shifted_to_step' | 'step_failed_wait_base';
+} {
+  const safeCount = Math.max(1, Math.round(countToSwitch || 3));
+  const safeSteps = Math.max(1, Math.round(steps || 3));
+  const newLoss = Number((Math.max(0, state.ratioAccumulatedLoss) + Math.max(0, lossStake)).toFixed(2));
+
+  if (!state.isInRatioStepRecovery) {
+    const nextLossCount = Math.max(0, state.ratioLossCount) + 1;
+    if (nextLossCount >= safeCount) {
+      const stepStake = calculateStepFirstStake(newLoss, safeSteps, payoutPercent);
+      return {
+        nextState: {
+          ratioLossCount: nextLossCount,
+          ratioAccumulatedLoss: newLoss,
+          isInRatioStepRecovery: true,
+          ratioRecoveryNeedsTriggerWin: false,
+          ratioStepWinStreak: 0,
+          ratioStepStake: stepStake,
+        },
+        transition: 'shifted_to_step',
+      };
+    }
+
+    return {
+      nextState: {
+        ratioLossCount: nextLossCount,
+        ratioAccumulatedLoss: newLoss,
+        isInRatioStepRecovery: false,
+        ratioRecoveryNeedsTriggerWin: false,
+        ratioStepWinStreak: 0,
+        ratioStepStake: 0,
+      },
+      transition: 'collecting_count',
+    };
+  }
+
+  return {
+    nextState: {
+      ratioLossCount: state.ratioLossCount,
+      ratioAccumulatedLoss: newLoss,
+      isInRatioStepRecovery: true,
+      ratioRecoveryNeedsTriggerWin: true,
+      ratioStepWinStreak: 0,
+      ratioStepStake: 0,
+    },
+    transition: 'step_failed_wait_base',
+  };
 }
 
 export default function App() {
@@ -347,6 +499,9 @@ export default function App() {
         modesConfig: normalizeModesConfig(saved.modesConfig),
         inInterModeVirtualCountEnabled: saved.inInterModeVirtualCountEnabled ?? false,
         inInterModeVirtualCountThreshold: saved.inInterModeVirtualCountThreshold ?? 2,
+        ratioRecoveryEnabled: saved.ratioRecoveryEnabled ?? false,
+        ratioRecoveryCountToSwitch: saved.ratioRecoveryCountToSwitch ?? 3,
+        ratioRecoverySteps: saved.ratioRecoverySteps ?? 3,
         virtualHookEnabled: saved.virtualHookEnabled ?? false,
         virtualHookLossThreshold: saved.virtualHookLossThreshold ?? 1,
         virtualHookVirtualStake: saved.virtualHookVirtualStake ?? (saved.stake || 0.35),
@@ -385,6 +540,9 @@ export default function App() {
       modesConfig: DEFAULT_IN_INTER_MODES,
       inInterModeVirtualCountEnabled: false,
       inInterModeVirtualCountThreshold: 2,
+      ratioRecoveryEnabled: false,
+      ratioRecoveryCountToSwitch: 3,
+      ratioRecoverySteps: 3,
       virtualHookEnabled: false,
       virtualHookLossThreshold: 1,
       virtualHookVirtualStake: 0.35,
@@ -409,6 +567,10 @@ export default function App() {
   });
   const [accumulatedLoss, setAccumulatedLoss] = useState<number>(() => {
     const savedParams = autoRecoveryStorage.loadTradingParams();
+    const savedRatioLoss = persistedMartingale?.ratioAccumulatedLoss ?? persistedMartingale?.accumulatedLoss ?? 0;
+    if (savedParams?.ratioRecoveryEnabled && savedRatioLoss > 0.01) {
+      return savedRatioLoss;
+    }
     const savedSeqLoss = Math.max(
       persistedMartingale?.modeAccumulatedLoss ?? 0,
       persistedMartingale?.accumulatedLoss ?? 0
@@ -624,6 +786,68 @@ export default function App() {
 
   const virtualCountLossesRef = useRef<number>(virtualCountLosses);
   virtualCountLossesRef.current = virtualCountLosses;
+
+  // Ratio Recovery State & Refs (non-consecutive base-stake loss counting -> Step Recovery)
+  const [ratioLossCount, setRatioLossCount] = useState<number>(() => {
+    return persistedMartingale?.ratioLossCount ?? 0;
+  });
+  const [ratioAccumulatedLoss, setRatioAccumulatedLoss] = useState<number>(() => {
+    return persistedMartingale?.ratioAccumulatedLoss ?? 0;
+  });
+  const [isInRatioStepRecovery, setIsInRatioStepRecovery] = useState<boolean>(() => {
+    return persistedMartingale?.isInRatioStepRecovery ?? false;
+  });
+  const [ratioRecoveryNeedsTriggerWin, setRatioRecoveryNeedsTriggerWin] = useState<boolean>(() => {
+    return persistedMartingale?.ratioRecoveryNeedsTriggerWin ?? false;
+  });
+  const [ratioStepWinStreak, setRatioStepWinStreak] = useState<number>(() => {
+    return persistedMartingale?.ratioStepWinStreak ?? 0;
+  });
+  const [ratioStepStake, setRatioStepStake] = useState<number>(() => {
+    return persistedMartingale?.ratioStepStake ?? 0;
+  });
+
+  const ratioLossCountRef = useRef<number>(ratioLossCount);
+  ratioLossCountRef.current = ratioLossCount;
+
+  const ratioAccumulatedLossRef = useRef<number>(ratioAccumulatedLoss);
+  ratioAccumulatedLossRef.current = ratioAccumulatedLoss;
+
+  const isInRatioStepRecoveryRef = useRef<boolean>(isInRatioStepRecovery);
+  isInRatioStepRecoveryRef.current = isInRatioStepRecovery;
+
+  const ratioRecoveryNeedsTriggerWinRef = useRef<boolean>(ratioRecoveryNeedsTriggerWin);
+  ratioRecoveryNeedsTriggerWinRef.current = ratioRecoveryNeedsTriggerWin;
+
+  const ratioStepWinStreakRef = useRef<number>(ratioStepWinStreak);
+  ratioStepWinStreakRef.current = ratioStepWinStreak;
+
+  const ratioStepStakeRef = useRef<number>(ratioStepStake);
+  ratioStepStakeRef.current = ratioStepStake;
+
+  const getGlobalRatioState = useCallback((): RatioRecoveryStateSnapshot => ({
+    ratioLossCount: ratioLossCountRef.current,
+    ratioAccumulatedLoss: ratioAccumulatedLossRef.current,
+    isInRatioStepRecovery: isInRatioStepRecoveryRef.current,
+    ratioRecoveryNeedsTriggerWin: ratioRecoveryNeedsTriggerWinRef.current,
+    ratioStepWinStreak: ratioStepWinStreakRef.current,
+    ratioStepStake: ratioStepStakeRef.current,
+  }), []);
+
+  const applyGlobalRatioState = useCallback((next: RatioRecoveryStateSnapshot) => {
+    ratioLossCountRef.current = next.ratioLossCount;
+    setRatioLossCount(next.ratioLossCount);
+    ratioAccumulatedLossRef.current = next.ratioAccumulatedLoss;
+    setRatioAccumulatedLoss(next.ratioAccumulatedLoss);
+    isInRatioStepRecoveryRef.current = next.isInRatioStepRecovery;
+    setIsInRatioStepRecovery(next.isInRatioStepRecovery);
+    ratioRecoveryNeedsTriggerWinRef.current = next.ratioRecoveryNeedsTriggerWin;
+    setRatioRecoveryNeedsTriggerWin(next.ratioRecoveryNeedsTriggerWin);
+    ratioStepWinStreakRef.current = next.ratioStepWinStreak;
+    setRatioStepWinStreak(next.ratioStepWinStreak);
+    ratioStepStakeRef.current = next.ratioStepStake;
+    setRatioStepStake(next.ratioStepStake);
+  }, []);
 
   // Refs for tracking mutable state in WS callbacks without re-triggering effects
   const isAutoTradingRef = useRef(isAutoTrading);
@@ -885,6 +1109,7 @@ export default function App() {
         isInVirtualShift: boolean;
         virtualShiftRealLosses: number;
         virtualShiftLossCount: number;
+        ratioState?: RatioRecoveryStateSnapshot;
         marketState?: MarketMartingaleState;
       }
     >
@@ -908,6 +1133,7 @@ export default function App() {
         isInVirtualShift: boolean;
         virtualShiftRealLosses: number;
         virtualShiftLossCount: number;
+        ratioState?: RatioRecoveryStateSnapshot;
         marketState?: MarketMartingaleState;
       }
     >
@@ -1243,6 +1469,12 @@ export default function App() {
       virtualCountLosses,
       isInModeShiftVirtual,
       modeShiftVirtualLosses,
+      ratioLossCount,
+      ratioAccumulatedLoss,
+      isInRatioStepRecovery,
+      ratioRecoveryNeedsTriggerWin,
+      ratioStepWinStreak,
+      ratioStepStake,
     });
   }, [
     currentMartingaleStep,
@@ -1272,6 +1504,12 @@ export default function App() {
     virtualCountLosses,
     isInModeShiftVirtual,
     modeShiftVirtualLosses,
+    ratioLossCount,
+    ratioAccumulatedLoss,
+    isInRatioStepRecovery,
+    ratioRecoveryNeedsTriggerWin,
+    ratioStepWinStreak,
+    ratioStepStake,
   ]);
 
   useEffect(() => {
@@ -1321,6 +1559,26 @@ export default function App() {
     // INDIVIDUAL MULTI-MARKET MARTINGALE (evaluated BEFORE global streak check so another market's win NEVER resets this market!):
     if (individualMultiMarketEnabledRef.current && !p.inInterModeEnabled && symbolOverride) {
       const mState = marketMartingaleStatesRef.current[symbolOverride];
+
+      if (p.ratioRecoveryEnabled) {
+        if (
+          mState?.isInRatioStepRecovery &&
+          !mState?.ratioRecoveryNeedsTriggerWin &&
+          (mState?.ratioAccumulatedLoss ?? 0) > 0.01
+        ) {
+          const calcStep =
+            (mState.ratioStepStake ?? 0) > 0
+              ? mState.ratioStepStake!
+              : calculateStepFirstStake(
+                  mState.ratioAccumulatedLoss ?? 0,
+                  p.ratioRecoverySteps ?? 3,
+                  payoutPercent
+                );
+          return Number(Math.max(0.35, calcStep).toFixed(2));
+        }
+        return Number(base.toFixed(2));
+      }
+
       const mStep = typeof stepOverride === 'number' ? stepOverride : (mState?.currentMartingaleStep ?? 0);
       const mLoss = typeof lossOverride === 'number' ? lossOverride : (mState?.accumulatedLoss ?? 0);
 
@@ -1376,6 +1634,26 @@ export default function App() {
       }
 
       return indivStake;
+    }
+
+    // RATIO RECOVERY GLOBAL STAKE CALCULATION (evaluated BEFORE consecutiveCount === 0 reset check):
+    if (p.ratioRecoveryEnabled) {
+      if (
+        isInRatioStepRecoveryRef.current &&
+        !ratioRecoveryNeedsTriggerWinRef.current &&
+        ratioAccumulatedLossRef.current > 0.01
+      ) {
+        const calcStep =
+          ratioStepStakeRef.current > 0
+            ? ratioStepStakeRef.current
+            : calculateStepFirstStake(
+                ratioAccumulatedLossRef.current,
+                p.ratioRecoverySteps ?? 3,
+                payoutPercent
+              );
+        return Number(Math.max(0.35, calcStep).toFixed(2));
+      }
+      return Number(base.toFixed(2));
     }
 
     // Check recent trade history cycle loss for real trades:
@@ -1928,7 +2206,7 @@ export default function App() {
     const pSec = Math.floor(pMs / 1000);
     const expiryMin = Math.max(1, Math.round(t.durationMinutes ?? paramsRef.current.duration ?? 1));
     if (
-      selectedStrategyRef.current.id === 'continuous_trade' ||
+      isContinuousStyleStrategy(selectedStrategyRef.current.id) ||
       selectedStrategyRef.current.id === 'smc_structure_confluence'
     ) {
       const secInCandle = pSec % 60;
@@ -1971,7 +2249,7 @@ export default function App() {
       // Mandatory Concurrency & Pre-Settlement Guarantee:
       // Every trade MUST be settled before any new trade is executed on that market (or globally).
       // There must never be any vacancies of running trades accumulating in history.
-      const isContinuous = selectedStrategyRef.current.id === 'continuous_trade';
+      const isContinuous = isContinuousStyleStrategy(selectedStrategyRef.current.id);
       const isCandle59sStrategy =
         isContinuous || selectedStrategyRef.current.id === 'smc_structure_confluence';
       const nowSecGuard = Math.floor(Date.now() / 1000);
@@ -2125,7 +2403,7 @@ export default function App() {
           : (autoRecoveryStorage.loadCorrectedLossItems() || [])
       ).filter((item) => item.status === 'pending_recovery' && (!isIndiv || p.inInterModeEnabled || item.symbol === targetSymbol));
 
-      if (pendingLossList.length > 0 && !shouldExecuteVirtual && !(p.inInterModeEnabled && currentModeRef.current >= 1)) {
+      if (pendingLossList.length > 0 && !shouldExecuteVirtual && !(p.inInterModeEnabled && currentModeRef.current >= 1) && !p.ratioRecoveryEnabled) {
         const rawRecords = tradeRecordsRef.current.length > 0 ? tradeRecordsRef.current : autoRecoveryStorage.loadTradeRecords();
         const scopedRecords = (isIndiv && !p.inInterModeEnabled)
           ? rawRecords.filter((t) => t.symbol === targetSymbol)
@@ -2771,10 +3049,110 @@ export default function App() {
               ? (savedPreWin.marketState.cycleLossCount || 0) + 1
               : Math.max((prevM.cycleLossCount || 0) + 1, symConsecCount, symAllConsec);
 
-            const symAccumulatedLoss = Math.max(lossStake, symCycleLoss, Number(((prevM.accumulatedLoss || 0) + lossStake).toFixed(2)));
-            const symNextStep = Math.max(symConsecCount, (prevM.currentMartingaleStep || 0) + 1);
             const mDefCase1 = VOLATILITY_MARKETS.find((m) => m.symbol === targetSymbolCase1);
             const symNameCase1 = finishedTrade.symbolName || mDefCase1?.name || targetSymbolCase1;
+
+            if (p.ratioRecoveryEnabled && !isTradeRecordVirtual(finishedTrade)) {
+              const prevRatioSym = extractMarketRatioState(prevM);
+              const countToSwitch = Math.max(1, p.ratioRecoveryCountToSwitch ?? 3);
+              const steps = Math.max(1, p.ratioRecoverySteps ?? 3);
+              const payoutPct = p.autoMartingalePayoutPercent || 83;
+              const { nextState: nextRatioSym, transition } = computeRatioNextStateOnLoss(
+                prevRatioSym,
+                lossStake,
+                countToSwitch,
+                steps,
+                payoutPct
+              );
+
+              const isPauseActiveCase1R = p.pauseTradeEnabled !== false;
+              const pauseLimitCase1R = Math.max(1, p.pauseLossThreshold ?? 2);
+              const shouldPauseSymCase1R = isPauseActiveCase1R && symPhaseLossCount >= pauseLimitCase1R;
+              const granSecCase1R = Math.max(60, candleGranularityRef.current || 60);
+              const nowSecCase1R = Math.floor(Date.now() / 1000);
+              const secondInCandleCase1R = nowSecCase1R % granSecCase1R;
+              const wallCandleEpochCase1R = nowSecCase1R - secondInCandleCase1R;
+              const lossSymCandlesCase1R = targetSymbolCase1 === p.symbol ? candlesRef.current : marketCandlesRef.current[targetSymbolCase1];
+              const latestCandleEpochCase1R = lossSymCandlesCase1R && lossSymCandlesCase1R.length > 0
+                ? lossSymCandlesCase1R[lossSymCandlesCase1R.length - 1].epoch
+                : wallCandleEpochCase1R;
+              const effectiveSettleEpochCase1R = Math.max(latestCandleEpochCase1R, wallCandleEpochCase1R);
+              const nextFreshEpochCase1R = secondInCandleCase1R <= 5 ? effectiveSettleEpochCase1R : effectiveSettleEpochCase1R + granSecCase1R;
+
+              if (shouldPauseSymCase1R) {
+                marketMinNextSignalCandleEpochRef.current[targetSymbolCase1] = nextFreshEpochCase1R;
+                marketPendingBreaksRef.current[targetSymbolCase1] = null;
+                if (targetSymbolCase1 === p.symbol) pendingStructureBreakRef.current = null;
+              } else {
+                marketMinNextSignalCandleEpochRef.current[targetSymbolCase1] = 0;
+              }
+
+              const nextStakeRatio = nextRatioSym.isInRatioStepRecovery && !nextRatioSym.ratioRecoveryNeedsTriggerWin
+                ? nextRatioSym.ratioStepStake
+                : Number(p.stake.toFixed(2));
+              const updatedTargetMRatio: MarketMartingaleState = {
+                ...prevM,
+                symbol: targetSymbolCase1,
+                currentMartingaleStep: nextRatioSym.isInRatioStepRecovery ? (nextRatioSym.ratioRecoveryNeedsTriggerWin ? 0 : nextRatioSym.ratioStepWinStreak) : nextRatioSym.ratioLossCount,
+                accumulatedLoss: nextRatioSym.ratioAccumulatedLoss,
+                cycleLossCount: shouldPauseSymCase1R ? 0 : (isPauseActiveCase1R ? symPhaseLossCount : 0),
+                isPausedAwaitingSignal: shouldPauseSymCase1R,
+                lastLossStake: lossStake,
+                ...nextRatioSym,
+                updatedAt: Date.now(),
+              };
+              marketMartingaleStatesRef.current[targetSymbolCase1] = updatedTargetMRatio;
+              setMarketMartingaleStates((prev) => {
+                const updated = { ...prev, [targetSymbolCase1]: updatedTargetMRatio };
+                autoRecoveryStorage.saveMarketMartingaleStates(updated);
+                return updated;
+              });
+
+              const newCorrectedItemR: CorrectedLossItem = {
+                id: `corrected-${contractId}-${Date.now()}`,
+                contractId,
+                symbol: targetSymbolCase1,
+                symbolName: symNameCase1,
+                lossAmount: nextRatioSym.ratioAccumulatedLoss,
+                entryBarrier: finishedTrade.entryBarrier,
+                exitBarrier: finishedTrade.exitBarrier,
+                localSettledOutcome: 'won',
+                derivConfirmedOutcome: 'lost',
+                timestamp: Date.now(),
+                status: 'pending_recovery',
+                recoveryStep: nextRatioSym.ratioLossCount,
+                recoveryStake: nextStakeRatio,
+              };
+              setCorrectedLossItems((prev) => {
+                const filtered = prev.filter((item) => item.contractId !== contractId);
+                const updated = [newCorrectedItemR, ...filtered];
+                autoRecoveryStorage.saveCorrectedLossItems(updated);
+                correctedLossItemsRef.current = updated;
+                return updated;
+              });
+
+              const ratioDesc = transition === 'shifted_to_step'
+                ? `Ratio Count ${nextRatioSym.ratioLossCount}/${countToSwitch} reached -> Step Recovery ($${nextStakeRatio.toFixed(2)} for ${steps} wins)`
+                : transition === 'step_failed_wait_base'
+                ? `Step Recovery loss -> Reset to Base Wait ($${nextStakeRatio.toFixed(2)}, Total Loss $${nextRatioSym.ratioAccumulatedLoss.toFixed(2)})`
+                : `Ratio Count ${nextRatioSym.ratioLossCount}/${countToSwitch} ($${nextRatioSym.ratioAccumulatedLoss.toFixed(2)}) -> Staying at $${nextStakeRatio.toFixed(2)}`;
+              setBotStatusMessage(`[Deriv Official Correction | ${mDefCase1?.shortName || targetSymbolCase1}]: Contract #${contractId} confirmed LOSS. ${ratioDesc}.`);
+              const stoppedIndivCase1R = checkTakeProfitAndStopLoss(case1Snapshot);
+              if (!stoppedIndivCase1R && !shouldPauseSymCase1R && selectedStrategyRef.current.id === 'smc_structure_confluence') {
+                deferredSmcReentryRef.current[targetSymbolCase1] = {
+                  direction: (finishedTrade.contractType === 'PUT' ? 'PUT' : 'CALL') as 'CALL' | 'PUT',
+                  symbolName: symNameCase1,
+                  createdAt: Date.now(),
+                };
+              } else {
+                delete deferredSmcReentryRef.current[targetSymbolCase1];
+              }
+              notifyOfficialSettlementDone(targetSymbolCase1);
+              return;
+            }
+
+            const symAccumulatedLoss = Math.max(lossStake, symCycleLoss, Number(((prevM.accumulatedLoss || 0) + lossStake).toFixed(2)));
+            const symNextStep = Math.max(symConsecCount, (prevM.currentMartingaleStep || 0) + 1);
             const maxMartingaleLimit = Math.max(1, p.maxMultiplier || 5);
             const maxAction = p.maxMartingaleAction || 'stop';
 
@@ -3093,10 +3471,34 @@ export default function App() {
             }
           }
 
+          let ratioHandledCase1 = false;
+          if (p.ratioRecoveryEnabled && !isTradeRecordVirtual(finishedTrade)) {
+            ratioHandledCase1 = true;
+            const prevRatioC1 = savedPreWin?.ratioState || getGlobalRatioState();
+            const countToSwitchC1 = Math.max(1, p.ratioRecoveryCountToSwitch ?? 3);
+            const stepsC1 = Math.max(1, p.ratioRecoverySteps ?? 3);
+            const payoutPctC1 = p.autoMartingalePayoutPercent || 83;
+            const { nextState: nextRatioC1 } = computeRatioNextStateOnLoss(
+              prevRatioC1,
+              lossStake,
+              countToSwitchC1,
+              stepsC1,
+              payoutPctC1
+            );
+            applyGlobalRatioState(nextRatioC1);
+            setAccumulatedLoss(nextRatioC1.ratioAccumulatedLoss);
+            accumulatedLossRef.current = nextRatioC1.ratioAccumulatedLoss;
+            const mirrorStep = nextRatioC1.isInRatioStepRecovery
+              ? (nextRatioC1.ratioRecoveryNeedsTriggerWin ? 0 : nextRatioC1.ratioStepWinStreak)
+              : nextRatioC1.ratioLossCount;
+            setCurrentMartingaleStep(mirrorStep);
+            currentMartingaleStepRef.current = mirrorStep;
+          }
+
           const maxMartingaleLimit = Math.max(1, p.maxMultiplier || 5);
           const maxAction = p.maxMartingaleAction || 'stop';
 
-          if (!p.inInterModeEnabled && nextStep >= maxMartingaleLimit) {
+          if (!p.inInterModeEnabled && !ratioHandledCase1 && nextStep >= maxMartingaleLimit) {
             if (maxAction === 'stop') {
               setIsAutoTrading(false);
               isAutoTradingRef.current = false;
@@ -3225,7 +3627,7 @@ export default function App() {
 
           const payoutRate = (p.autoMartingalePayoutPercent || 83) / 100;
           const isInModeRecoveryCase1 = Boolean(p.inInterModeEnabled) && currentModeRef.current >= 1;
-          const nextRecoveryStake = isInModeRecoveryCase1
+          const nextRecoveryStake = ratioHandledCase1 || isInModeRecoveryCase1
             ? calculateCurrentStake()
             : Math.max(
                 Math.ceil((finalAccumulatedLoss / payoutRate) * 100) / 100,
@@ -3257,12 +3659,14 @@ export default function App() {
           }
 
           autoRecoveryStorage.saveMartingaleState({
-            currentMartingaleStep: nextStep,
+            currentMartingaleStep: ratioHandledCase1 ? currentMartingaleStepRef.current : nextStep,
             cycleLossCount: shouldPauseCase1 ? 0 : case1PhaseLossCount,
             isPausedAwaitingSignal: shouldPauseCase1,
             recoveryLockedMarket: null,
             startingBalance: startingBalanceRef.current,
-            accumulatedLoss: p.inInterModeEnabled && currentModeRef.current >= 1 ? modeAccumulatedLossRef.current : finalAccumulatedLoss,
+            accumulatedLoss: ratioHandledCase1
+              ? ratioAccumulatedLossRef.current
+              : (p.inInterModeEnabled && currentModeRef.current >= 1 ? modeAccumulatedLossRef.current : finalAccumulatedLoss),
             currentPhase: currentPhaseRef.current,
             currentMode: currentModeRef.current,
             defaultModeLossCount: defaultModeLossCountRef.current,
@@ -3276,6 +3680,12 @@ export default function App() {
             isInVirtualShift: isInVirtualShiftRef.current,
             virtualShiftRealLosses: virtualShiftRealLossesRef.current,
             virtualShiftLossCount: virtualShiftLossCountRef.current,
+            ratioLossCount: ratioLossCountRef.current,
+            ratioAccumulatedLoss: ratioAccumulatedLossRef.current,
+            isInRatioStepRecovery: isInRatioStepRecoveryRef.current,
+            ratioRecoveryNeedsTriggerWin: ratioRecoveryNeedsTriggerWinRef.current,
+            ratioStepWinStreak: ratioStepWinStreakRef.current,
+            ratioStepStake: ratioStepStakeRef.current,
           });
 
           // 4. File this corrected trade in our Corrected Loss Alert Counter Box with full cycle loss!
@@ -3367,7 +3777,7 @@ export default function App() {
             const nowSec = Math.floor(Date.now() / 1000);
             const secondInCandle = nowSec % granSecCase1V;
             const settleCandleEpoch = nowSec - secondInCandle;
-            if (selectedStrategyRef.current.id !== 'continuous_trade') {
+            if (!isContinuousStyleStrategy(selectedStrategyRef.current.id)) {
               lastExecutedCandleEpochRef.current = settleCandleEpoch;
               minNextSignalCandleEpochRef.current = settleCandleEpoch + granSecCase1V;
             } else {
@@ -3524,6 +3934,53 @@ export default function App() {
             const symCase2 = finishedTrade.symbol || p.symbol;
             const mDefCase2 = VOLATILITY_MARKETS.find((m) => m.symbol === symCase2);
             const inFlightForSym = activeTradesRef.current.get(symCase2);
+
+            if (p.ratioRecoveryEnabled && !isTradeRecordVirtual(finishedTrade)) {
+              const baseRatioC2 = savedPreLoss?.marketState
+                ? extractMarketRatioState(savedPreLoss.marketState)
+                : extractMarketRatioState(marketMartingaleStatesRef.current[symCase2]);
+              const stepsC2 = Math.max(1, p.ratioRecoverySteps ?? 3);
+              const payoutPctC2 = p.autoMartingalePayoutPercent || 83;
+              const { nextState: nextRatioC2, transition } = computeRatioNextStateOnWin(
+                baseRatioC2,
+                positiveProfit,
+                stepsC2,
+                payoutPctC2
+              );
+              const updatedMStateC2: MarketMartingaleState = {
+                ...(marketMartingaleStatesRef.current[symCase2] || { symbol: symCase2 }),
+                symbol: symCase2,
+                currentMartingaleStep: nextRatioC2.isInRatioStepRecovery ? (nextRatioC2.ratioRecoveryNeedsTriggerWin ? 0 : nextRatioC2.ratioStepWinStreak) : nextRatioC2.ratioLossCount,
+                accumulatedLoss: nextRatioC2.ratioAccumulatedLoss,
+                cycleLossCount: 0,
+                isPausedAwaitingSignal: false,
+                lastLossStake: undefined,
+                ...nextRatioC2,
+                updatedAt: Date.now(),
+              };
+              marketMartingaleStatesRef.current[symCase2] = updatedMStateC2;
+              setMarketMartingaleStates((prev) => {
+                const updated = { ...prev, [symCase2]: updatedMStateC2 };
+                autoRecoveryStorage.saveMarketMartingaleStates(updated);
+                return updated;
+              });
+              marketPendingBreaksRef.current[symCase2] = null;
+              if (symCase2 === p.symbol) pendingStructureBreakRef.current = null;
+              setCorrectedLossItems((prev) => {
+                const updated = prev.filter((item) => item.symbol !== symCase2);
+                autoRecoveryStorage.saveCorrectedLossItems(updated);
+                correctedLossItemsRef.current = updated;
+                return updated;
+              });
+              setBotStatusMessage(
+                `[Deriv Official Confirmation | ${mDefCase2?.shortName || symCase2}]: Contract #${contractId} confirmed WON! (+$${positiveProfit.toFixed(2)}). Ratio Recovery (${transition}) updated.`
+              );
+              delete deferredSmcReentryRef.current[symCase2];
+              checkTakeProfitAndStopLoss(case2Snapshot);
+              notifyOfficialSettlementDone(symCase2);
+              return;
+            }
+
             const resetMState: MarketMartingaleState = {
               symbol: symCase2,
               currentMartingaleStep: 0,
@@ -3553,6 +4010,55 @@ export default function App() {
             delete deferredSmcReentryRef.current[symCase2];
             checkTakeProfitAndStopLoss(case2Snapshot);
             notifyOfficialSettlementDone(symCase2);
+            return;
+          }
+
+          if (p.ratioRecoveryEnabled && !isTradeRecordVirtual(finishedTrade) && savedPreLoss?.ratioState) {
+            const stepsC2 = Math.max(1, p.ratioRecoverySteps ?? 3);
+            const payoutPctC2 = p.autoMartingalePayoutPercent || 83;
+            const { nextState: nextRatioC2, transition } = computeRatioNextStateOnWin(
+              savedPreLoss.ratioState,
+              positiveProfit,
+              stepsC2,
+              payoutPctC2
+            );
+            applyGlobalRatioState(nextRatioC2);
+            const mirrorStepC2 = nextRatioC2.isInRatioStepRecovery
+              ? (nextRatioC2.ratioRecoveryNeedsTriggerWin ? 0 : nextRatioC2.ratioStepWinStreak)
+              : nextRatioC2.ratioLossCount;
+            setCurrentMartingaleStep(mirrorStepC2);
+            currentMartingaleStepRef.current = mirrorStepC2;
+            setAccumulatedLoss(nextRatioC2.ratioAccumulatedLoss);
+            accumulatedLossRef.current = nextRatioC2.ratioAccumulatedLoss;
+            setCycleLossCount(0);
+            cycleLossCountRef.current = 0;
+            setIsPausedAwaitingSignal(false);
+            isPausedAwaitingSignalRef.current = false;
+            setRecoveryLockedMarket(null);
+            recoveryLockedMarketRef.current = null;
+            if (!inFlightTrade) {
+              autoRecoveryStorage.clearActiveTrade();
+            }
+            autoRecoveryStorage.clearCorrectedLossItems();
+            correctedLossItemsRef.current = [];
+            setCorrectedLossItems([]);
+
+            autoRecoveryStorage.saveMartingaleState({
+              currentMartingaleStep: mirrorStepC2,
+              cycleLossCount: 0,
+              isPausedAwaitingSignal: false,
+              recoveryLockedMarket: null,
+              startingBalance: startingBalanceRef.current,
+              accumulatedLoss: nextRatioC2.ratioAccumulatedLoss,
+              currentPhase: 1,
+              ...nextRatioC2,
+            });
+            setBotStatusMessage(
+              `[Deriv Official Confirmation]: Contract #${contractId} confirmed WON! (+$${positiveProfit.toFixed(2)}). Ratio Recovery (${transition}) updated.`
+            );
+            delete deferredSmcReentryRef.current[finishedTrade.symbol || p.symbol];
+            checkTakeProfitAndStopLoss(case2Snapshot);
+            notifyOfficialSettlementDone(finishedTrade.symbol);
             return;
           }
 
@@ -4280,6 +4786,7 @@ export default function App() {
             recoveryLockedMarket: null,
             isInVirtualCount: isInVirtualCountRef.current,
             virtualCountLosses: virtualCountLossesRef.current,
+            ...getGlobalRatioState(),
           });
 
           const granSecVW = Math.max(60, candleGranularityRef.current || 60);
@@ -4303,7 +4810,7 @@ export default function App() {
                 return next;
               });
             }
-            if (selectedStrategyRef.current.id !== 'continuous_trade') {
+            if (!isContinuousStyleStrategy(selectedStrategyRef.current.id)) {
               marketLastExecutedCandleEpochRef.current[tradeSymbolV] = settleCandleEpoch;
               marketMinNextSignalCandleEpochRef.current[tradeSymbolV] = settleCandleEpoch + granSecVW;
             } else {
@@ -4312,7 +4819,7 @@ export default function App() {
           } else {
             pendingStructureBreakRef.current = null;
             marketPendingBreaksRef.current = {};
-            if (selectedStrategyRef.current.id !== 'continuous_trade') {
+            if (!isContinuousStyleStrategy(selectedStrategyRef.current.id)) {
               lastExecutedCandleEpochRef.current = settleCandleEpoch;
               minNextSignalCandleEpochRef.current = settleCandleEpoch + granSecVW;
             } else {
@@ -4443,6 +4950,7 @@ export default function App() {
             virtualSwitchStageProfit: virtualSwitchStageProfitRef.current,
             isInVirtualCount: isInVirtualCountRef.current,
             virtualCountLosses: virtualCountLossesRef.current,
+            ...getGlobalRatioState(),
           });
 
           if (isIndivV) {
@@ -4452,7 +4960,7 @@ export default function App() {
             pendingStructureBreakRef.current = null;
             marketPendingBreaksRef.current = {};
           }
-          if (selectedStrategyRef.current.id !== 'continuous_trade') {
+          if (!isContinuousStyleStrategy(selectedStrategyRef.current.id)) {
             if (!isIndivV) {
               lastExecutedCandleEpochRef.current = secondInCandle > 5 ? effectiveSettleEpoch : effectiveSettleEpoch - granSecV;
             }
@@ -4549,6 +5057,7 @@ export default function App() {
           marketState: isIndivWin && marketMartingaleStatesRef.current[winSymSnap]
             ? { ...marketMartingaleStatesRef.current[winSymSnap] }
             : undefined,
+          ratioState: !isIndivWin ? getGlobalRatioState() : undefined,
         });
         if (preWinPhaseStateRef.current.size > 50) {
           const oldestKey = preWinPhaseStateRef.current.keys().next().value;
@@ -4640,10 +5149,110 @@ export default function App() {
 
         if (isIndivWin) {
           // INDIVIDUAL MULTI-MARKET WIN:
-          // Reset ONLY this winning market's independent Martingale, corrected items, pending breakouts & swing IDs.
+          // Reset ONLY this winning market's independent Martingale (or update Ratio Recovery), corrected items, pending breakouts & swing IDs.
           // Never wipe other markets' active Martingale streaks, pending breakouts, or structures!
           const winSymbol = winSymSnap;
           const mDef = VOLATILITY_MARKETS.find((m) => m.symbol === winSymbol);
+
+          if (p.ratioRecoveryEnabled && !isTradeRecordVirtual(finishedTrade)) {
+            const winProfitForSym = finalizedProfit > 0
+              ? finalizedProfit
+              : Number(Math.max(0, potentialPayout - finishedTrade.stake).toFixed(2));
+            const stepsSym = Math.max(1, p.ratioRecoverySteps ?? 3);
+            const payoutSym = p.autoMartingalePayoutPercent || 83;
+            const prevRatioSym = extractMarketRatioState(marketMartingaleStatesRef.current[winSymbol]);
+            const { nextState: nextRatioSym, transition: ratioSymTransition } = computeRatioNextStateOnWin(
+              prevRatioSym,
+              winProfitForSym,
+              stepsSym,
+              payoutSym
+            );
+            const mirrorStepSym = nextRatioSym.isInRatioStepRecovery
+              ? (nextRatioSym.ratioRecoveryNeedsTriggerWin ? 0 : nextRatioSym.ratioStepWinStreak)
+              : nextRatioSym.ratioLossCount;
+
+            const updatedMState: MarketMartingaleState = {
+              symbol: winSymbol,
+              currentMartingaleStep: mirrorStepSym,
+              accumulatedLoss: nextRatioSym.ratioAccumulatedLoss,
+              cycleLossCount: 0,
+              isPausedAwaitingSignal: false,
+              currentPhase: 1,
+              lastTradeDirection: (finishedTrade.contractType === 'PUT' ? 'PUT' : 'CALL') as 'CALL' | 'PUT',
+              lastLossStake: marketMartingaleStatesRef.current[winSymbol]?.lastLossStake,
+              ...nextRatioSym,
+              updatedAt: Date.now(),
+            };
+            marketMartingaleStatesRef.current[winSymbol] = updatedMState;
+            setMarketMartingaleStates((prev) => {
+              const updated = { ...prev, [winSymbol]: updatedMState };
+              autoRecoveryStorage.saveMarketMartingaleStates(updated);
+              return updated;
+            });
+
+            setCorrectedLossItems((prev) => {
+              const updated = prev.filter((item) => item.symbol !== winSymbol);
+              autoRecoveryStorage.saveCorrectedLossItems(updated);
+              correctedLossItemsRef.current = updated;
+              return updated;
+            });
+
+            marketPendingBreaksRef.current[winSymbol] = null;
+            if (winSymbol === p.symbol) pendingStructureBreakRef.current = null;
+            delete deferredSmcReentryRef.current[winSymbol];
+
+            const granSecWinInd = Math.max(60, candleGranularityRef.current || 60);
+            const nowSecR = Math.floor(Date.now() / 1000);
+            const secondInCandleR = nowSecR % granSecWinInd;
+            const winSymCandlesR = winSymbol === p.symbol ? candlesRef.current : marketCandlesRef.current[winSymbol];
+            const settleCandleEpochR = winSymCandlesR && winSymCandlesR.length > 0
+              ? winSymCandlesR[winSymCandlesR.length - 1].epoch
+              : (nowSecR - secondInCandleR);
+            const nextFreshEpochR = secondInCandleR <= 5 ? settleCandleEpochR : settleCandleEpochR + granSecWinInd;
+            if (!isContinuousStyleStrategy(selectedStrategyRef.current.id)) {
+              if (secondInCandleR > 5) {
+                marketLastExecutedCandleEpochRef.current[winSymbol] = settleCandleEpochR;
+              }
+              marketMinNextSignalCandleEpochRef.current[winSymbol] = nextFreshEpochR;
+            } else {
+              marketMinNextSignalCandleEpochRef.current[winSymbol] = 0;
+            }
+
+            const smcR = winSymbol === p.symbol
+              ? (latestSmcResultRef.current || marketSmcRef.current[winSymbol])
+              : marketSmcRef.current[winSymbol];
+            if (smcR?.structures) {
+              smcR.structures.forEach((s) => tradedStructureIdsRef.current.add(s.id));
+            }
+            if (smcR?.activeSwingHigh) {
+              tradedStructureIdsRef.current.add(`${winSymbol}-swing-high-${smcR.activeSwingHigh.time}-${smcR.activeSwingHigh.price.toFixed(4)}`);
+              tradedStructureIdsRef.current.add(`live-break-high-${winSymbol}-${smcR.activeSwingHigh.time}-${smcR.activeSwingHigh.price.toFixed(4)}`);
+            }
+            if (smcR?.activeSwingLow) {
+              tradedStructureIdsRef.current.add(`${winSymbol}-swing-low-${smcR.activeSwingLow.time}-${smcR.activeSwingLow.price.toFixed(4)}`);
+              tradedStructureIdsRef.current.add(`live-break-low-${winSymbol}-${smcR.activeSwingLow.time}-${smcR.activeSwingLow.price.toFixed(4)}`);
+            }
+            const cListR = winSymbol === p.symbol ? candlesRef.current : marketCandlesRef.current[winSymbol];
+            if (cListR && cListR.length >= 10) {
+              const calculatedR = calculateSMC(cListR, smcConfigRef.current);
+              calculatedR.structures.forEach((s) => tradedStructureIdsRef.current.add(s.id));
+            }
+
+            const countThreshSym = Math.max(1, p.ratioRecoveryCountToSwitch ?? 3);
+            const ratioWinMsg = ratioSymTransition === 'step_completed'
+              ? `[${mDef?.shortName || winSymbol} Ratio Recovery Complete (+$${winProfitForSym.toFixed(2)})]: ${stepsSym}-Step Recovery finished! Reset to base stake ($${p.stake.toFixed(2)}).`
+              : ratioSymTransition === 'trigger_recalc'
+              ? `[${mDef?.shortName || winSymbol} Ratio Win (+$${winProfitForSym.toFixed(2)})]: Base trigger win! Recalculated ${stepsSym}-Step stake = $${nextRatioSym.ratioStepStake.toFixed(2)} (Remaining loss: $${nextRatioSym.ratioAccumulatedLoss.toFixed(2)}).`
+              : ratioSymTransition === 'step_continue'
+              ? `[${mDef?.shortName || winSymbol} Step Win ${nextRatioSym.ratioStepWinStreak}/${stepsSym} (+$${winProfitForSym.toFixed(2)})]: Next step stake = $${nextRatioSym.ratioStepStake.toFixed(2)} (Remaining loss: $${nextRatioSym.ratioAccumulatedLoss.toFixed(2)}).`
+              : `[${mDef?.shortName || winSymbol} WON (+$${winProfitForSym.toFixed(2)})]: Ratio Count stays at ${nextRatioSym.ratioLossCount}/${countThreshSym} (-$${nextRatioSym.ratioAccumulatedLoss.toFixed(2)} loss preserved). Continuing at base stake ($${p.stake.toFixed(2)}).`;
+            setBotStatusMessage(ratioWinMsg);
+
+            if (!isVirtualRecord(resolvedFinishedTrade)) {
+              checkTakeProfitAndStopLoss(resolvedSnapshot);
+            }
+            return;
+          }
 
           const resetMState: MarketMartingaleState = {
             symbol: winSymbol,
@@ -4683,7 +5292,7 @@ export default function App() {
             ? winSymCandles[winSymCandles.length - 1].epoch
             : (nowSec - secondInCandle);
           const nextFreshEpoch = secondInCandle <= 5 ? settleCandleEpoch : settleCandleEpoch + granSecWinInd;
-          if (selectedStrategyRef.current.id !== 'continuous_trade') {
+          if (!isContinuousStyleStrategy(selectedStrategyRef.current.id)) {
             if (secondInCandle > 5) {
               marketLastExecutedCandleEpochRef.current[winSymbol] = settleCandleEpoch;
             }
@@ -4718,7 +5327,7 @@ export default function App() {
                 ? ` [Virtual Win (0/${threshold} losses). Stays on Virtual]`
                 : ` [Real Account Won! Switched back to Virtual Count (0/${threshold} losses)]`)
             : '';
-          const nextMsgAction = selectedStrategyRef.current.id === 'continuous_trade'
+          const nextMsgAction = isContinuousStyleStrategy(selectedStrategyRef.current.id)
             ? 'Continuing execution on next candle...'
             : 'Waiting for next valid Break of Structure or CHoCH signal...';
           setBotStatusMessage(
@@ -4741,12 +5350,26 @@ export default function App() {
         const isActiveInInterPartialRecovery =
           Boolean(p.inInterModeEnabled) &&
           remainingSeqLossGlobal > 0.01;
+        const ratioWinCalc = p.ratioRecoveryEnabled
+          ? computeRatioNextStateOnWin(
+              getGlobalRatioState(),
+              winProfitForInter,
+              Math.max(1, p.ratioRecoverySteps ?? 3),
+              p.autoMartingalePayoutPercent || 83
+            )
+          : null;
+        const keepRatioLossOnWin = Boolean(ratioWinCalc && ratioWinCalc.nextState.ratioAccumulatedLoss > 0.01);
 
-        // Clear corrected loss items and pause state on win; keep remaining sequential loss if partial recovery
+        // Clear corrected loss items and pause state on win; keep remaining sequential loss if partial / ratio recovery
         correctedWinCreditRef.current = 0;
-        setCurrentMartingaleStep(0);
-        currentMartingaleStepRef.current = 0;
-        if (!isActiveInInterPartialRecovery) {
+        const ratioMirrorStepOnWin = ratioWinCalc
+          ? (ratioWinCalc.nextState.isInRatioStepRecovery
+              ? (ratioWinCalc.nextState.ratioRecoveryNeedsTriggerWin ? 0 : ratioWinCalc.nextState.ratioStepWinStreak)
+              : ratioWinCalc.nextState.ratioLossCount)
+          : 0;
+        setCurrentMartingaleStep(ratioWinCalc ? ratioMirrorStepOnWin : 0);
+        currentMartingaleStepRef.current = ratioWinCalc ? ratioMirrorStepOnWin : 0;
+        if (!isActiveInInterPartialRecovery && !keepRatioLossOnWin) {
           setAccumulatedLoss(0);
           accumulatedLossRef.current = 0;
         }
@@ -4765,7 +5388,60 @@ export default function App() {
         correctedLossItemsRef.current = [];
         setCorrectedLossItems([]);
 
-        if (p.inInterModeEnabled) {
+        if (p.ratioRecoveryEnabled && ratioWinCalc) {
+          const { nextState: nextRatioWin, transition: ratioWinTransition } = ratioWinCalc;
+          const stepsRatio = Math.max(1, p.ratioRecoverySteps ?? 3);
+          const countThreshRatio = Math.max(1, p.ratioRecoveryCountToSwitch ?? 3);
+          applyGlobalRatioState(nextRatioWin);
+          setAccumulatedLoss(nextRatioWin.ratioAccumulatedLoss);
+          accumulatedLossRef.current = nextRatioWin.ratioAccumulatedLoss;
+          setCurrentMartingaleStep(ratioMirrorStepOnWin);
+          currentMartingaleStepRef.current = ratioMirrorStepOnWin;
+
+          autoRecoveryStorage.saveMartingaleState({
+            currentMartingaleStep: ratioMirrorStepOnWin,
+            cycleLossCount: 0,
+            isPausedAwaitingSignal: false,
+            recoveryLockedMarket: null,
+            startingBalance: startingBalanceRef.current,
+            accumulatedLoss: nextRatioWin.ratioAccumulatedLoss,
+            currentPhase: 1,
+            currentMode: 0,
+            defaultModeLossCount: 0,
+            inModeLossCount: 0,
+            modeFirstStake: 0,
+            modeAccumulatedLoss: 0,
+            isInVirtualCount: p.virtualCountEnabled ? true : isInVirtualCountRef.current,
+            virtualCountLosses: 0,
+            realConsecutiveLosses: 0,
+            isInModeShiftVirtual: false,
+            modeShiftVirtualLosses: 0,
+            ...nextRatioWin,
+          });
+
+          const thresholdV = Math.max(1, p.virtualCountThreshold ?? 3);
+          const vCountWinInfo = p.virtualCountEnabled
+            ? ` [Real Account Won! Switched back to Virtual Count (0/${thresholdV} losses)]`
+            : '';
+
+          if (ratioWinTransition === 'step_completed') {
+            setBotStatusMessage(
+              `Trade #${contractId} WON! (+$${winProfitForInter.toFixed(2)}). Ratio Recovery ${stepsRatio}-Step sequence COMPLETE! Reset to base stake ($${p.stake.toFixed(2)}).${vCountWinInfo}`
+            );
+          } else if (ratioWinTransition === 'trigger_recalc') {
+            setBotStatusMessage(
+              `Trade #${contractId} WON! (+$${winProfitForInter.toFixed(2)}). Trigger win confirmed — recalculated ${stepsRatio}-Step Recovery for -$${nextRatioWin.ratioAccumulatedLoss.toFixed(2)} loss → Next stake: $${nextRatioWin.ratioStepStake.toFixed(2)}.${vCountWinInfo}`
+            );
+          } else if (ratioWinTransition === 'step_continue') {
+            setBotStatusMessage(
+              `Trade #${contractId} WON! (+$${winProfitForInter.toFixed(2)}). Ratio Step Win ${nextRatioWin.ratioStepWinStreak}/${stepsRatio}! Remaining loss: $${nextRatioWin.ratioAccumulatedLoss.toFixed(2)} → Continuing at $${nextRatioWin.ratioStepStake.toFixed(2)}.${vCountWinInfo}`
+            );
+          } else {
+            setBotStatusMessage(
+              `Trade #${contractId} WON! (+$${winProfitForInter.toFixed(2)}). Ratio Count preserved at ${nextRatioWin.ratioLossCount}/${countThreshRatio} (-$${nextRatioWin.ratioAccumulatedLoss.toFixed(2)} loss). Continuing at base stake ($${p.stake.toFixed(2)}).${vCountWinInfo}`
+            );
+          }
+        } else if (p.inInterModeEnabled) {
           const mode = currentModeRef.current;
           const winProfit = winProfitForInter;
           const currentSeqLoss = currentSeqLossGlobal;
@@ -4933,6 +5609,7 @@ export default function App() {
             realConsecutiveLosses: 0,
             isInModeShiftVirtual: false,
             modeShiftVirtualLosses: 0,
+            ...getGlobalRatioState(),
           });
 
           const recoveryCycleInfo = p.autoMartingaleEnabled ? 'Auto Martingale 83% recovery cycle' : 'Martingale cycle';
@@ -4942,7 +5619,7 @@ export default function App() {
                 ? ` [Virtual Win (0/${threshold} losses). Stays on Virtual]`
                 : ` [Real Account Won! Switched back to Virtual Count (0/${threshold} losses)]`)
             : '';
-          const isContinuous = selectedStrategyRef.current.id === 'continuous_trade';
+          const isContinuous = isContinuousStyleStrategy(selectedStrategyRef.current.id);
           const nextActionMsg = isContinuous
             ? 'Continuing execution on next candle at 59s...'
             : 'Waiting for next valid Break of Structure or CHoCH signal...';
@@ -5007,7 +5684,7 @@ export default function App() {
             ? vWinCandles[vWinCandles.length - 1].epoch
             : (nowSecV - secondInCandleV);
           const nextFreshEpochV = secondInCandleV <= 5 ? settleEpochV : settleEpochV + granSecVWin;
-          if (selectedStrategyRef.current.id !== 'continuous_trade') {
+          if (!isContinuousStyleStrategy(selectedStrategyRef.current.id)) {
             if (secondInCandleV > 5) {
               marketLastExecutedCandleEpochRef.current[vWinSymbol] = settleEpochV;
             }
@@ -5077,6 +5754,7 @@ export default function App() {
           isInModeShiftVirtual: isInModeShiftVirtualRef.current,
           modeShiftVirtualLosses: modeShiftVirtualLossesRef.current,
           realConsecutiveLosses: realConsecutiveLossesRef.current,
+          ...getGlobalRatioState(),
         });
 
         pendingStructureBreakRef.current = null;
@@ -5092,7 +5770,7 @@ export default function App() {
         ? winSymCandles[winSymCandles.length - 1].epoch
         : (nowSec - secondInCandle);
       const nextFreshEpoch = secondInCandle <= 5 ? settleCandleEpoch : settleCandleEpoch + granSecWin;
-      if (selectedStrategyRef.current.id !== 'continuous_trade') {
+      if (!isContinuousStyleStrategy(selectedStrategyRef.current.id)) {
         if (secondInCandle > 5) {
           lastExecutedCandleEpochRef.current = settleCandleEpoch;
           marketLastExecutedCandleEpochRef.current[winSym] = settleCandleEpoch;
@@ -5167,6 +5845,7 @@ export default function App() {
           marketState: isIndivLossSnap && marketMartingaleStatesRef.current[lossSymSnap]
             ? { ...marketMartingaleStatesRef.current[lossSymSnap] }
             : undefined,
+          ratioState: !isIndivLossSnap ? getGlobalRatioState() : undefined,
         });
         if (preLossPhaseStateRef.current.size > 50) {
           const oldestKey = preLossPhaseStateRef.current.keys().next().value;
@@ -5291,17 +5970,38 @@ export default function App() {
               p.virtualCountEnabled ||
               (p.inInterModeEnabled && p.inInterModeVirtualCountEnabled)
             ) && isTradeRecordVirtual(finishedTrade);
-          // Virtual trades strictly use default flat stake (0.35) and NEVER increment real Martingale
-          const nextStep = isVirtualTrade ? (prevM.currentMartingaleStep || 0) : (prevM.currentMartingaleStep || 0) + 1;
-          const newAccumulatedLoss = isVirtualTrade ? (prevM.accumulatedLoss || 0) : Number(((prevM.accumulatedLoss || 0) + lossStake).toFixed(2));
+          const prevRatioM = extractMarketRatioState(prevM);
+          let nextRatioM: RatioRecoveryStateSnapshot = prevRatioM;
+          let ratioLossTransitionM: 'collecting_count' | 'shifted_to_step' | 'step_failed_wait_base' = 'collecting_count';
+          if (p.ratioRecoveryEnabled && !isVirtualTrade) {
+            const ratioResM = computeRatioNextStateOnLoss(
+              prevRatioM,
+              lossStake,
+              Math.max(1, p.ratioRecoveryCountToSwitch ?? 3),
+              Math.max(1, p.ratioRecoverySteps ?? 3),
+              p.autoMartingalePayoutPercent || 83
+            );
+            nextRatioM = ratioResM.nextState;
+            ratioLossTransitionM = ratioResM.transition;
+          }
+
+          // Virtual trades strictly use default flat stake (0.35) and NEVER increment real Martingale or Ratio Recovery
+          const nextStep = p.ratioRecoveryEnabled
+            ? (nextRatioM.isInRatioStepRecovery
+                ? (nextRatioM.ratioRecoveryNeedsTriggerWin ? 0 : nextRatioM.ratioStepWinStreak)
+                : nextRatioM.ratioLossCount)
+            : (isVirtualTrade ? (prevM.currentMartingaleStep || 0) : (prevM.currentMartingaleStep || 0) + 1);
+          const newAccumulatedLoss = p.ratioRecoveryEnabled
+            ? nextRatioM.ratioAccumulatedLoss
+            : (isVirtualTrade ? (prevM.accumulatedLoss || 0) : Number(((prevM.accumulatedLoss || 0) + lossStake).toFixed(2)));
           // Post-Martingale MUST count and enforce consecutive losses for ALL features (Virtual and Real)!
           const nextCycleLossCount = (prevM.cycleLossCount || 0) + 1;
           const pauseLimit = Math.max(1, p.pauseLossThreshold ?? 2);
           const maxMartingaleLimit = Math.max(1, p.maxMultiplier || 5);
           const maxAction = p.maxMartingaleAction || 'stop';
 
-          // Max multiplier check (applies to real trading only)
-          if (!isVirtualTrade && nextStep >= maxMartingaleLimit) {
+          // Max multiplier check (applies to real trading when Ratio Recovery is NOT active)
+          if (!p.ratioRecoveryEnabled && !isVirtualTrade && nextStep >= maxMartingaleLimit) {
             if (maxAction === 'stop') {
               setIsAutoTrading(false);
               isAutoTradingRef.current = false;
@@ -5367,7 +6067,7 @@ export default function App() {
             cycleLossCountRef.current = 0;
             setIsPausedAwaitingSignal(false);
             isPausedAwaitingSignalRef.current = false;
-            if (selectedStrategyRef.current.id !== 'continuous_trade') {
+            if (!isContinuousStyleStrategy(selectedStrategyRef.current.id)) {
               marketLastExecutedCandleEpochRef.current[tradeSymbol] =
                 secondInCandle > 5 ? effectiveSettleEpoch : effectiveSettleEpoch - granSecInd;
             }
@@ -5416,6 +6116,7 @@ export default function App() {
             isPausedAwaitingSignal: isPausedForMarket,
             lastTradeDirection: (finishedTrade.contractType === 'PUT' ? 'PUT' : 'CALL') as 'CALL' | 'PUT',
             lastLossStake: lossStake,
+            ...(p.ratioRecoveryEnabled ? nextRatioM : {}),
             updatedAt: Date.now(),
           };
 
@@ -5436,6 +6137,7 @@ export default function App() {
             isInVirtualShift: isInVirtualShiftRef.current,
             virtualShiftRealLosses: virtualShiftRealLossesRef.current,
             virtualShiftLossCount: virtualShiftLossCountRef.current,
+            ...getGlobalRatioState(),
           });
 
           const nextRecoveryStake = calculateCurrentStake(nextStep, newAccumulatedLoss, tradeSymbol);
@@ -5449,13 +6151,26 @@ export default function App() {
             ? `[Real Account Trading] `
             : '';
 
+          const ratioCountThreshInd = Math.max(1, p.ratioRecoveryCountToSwitch ?? 3);
+          const ratioStepsInd = Math.max(1, p.ratioRecoverySteps ?? 3);
+          const ratioIndDesc = nextRatioM.isInRatioStepRecovery
+            ? (nextRatioM.ratioRecoveryNeedsTriggerWin
+                ? `Ratio Reset to Base ($${(p.stake ?? 0.35).toFixed(2)} awaiting trigger win | -$${newAccumulatedLoss.toFixed(2)} loss)`
+                : `Ratio ${ratioStepsInd}-Step Recovery ($${nextRecoveryStake.toFixed(2)} stake | -$${newAccumulatedLoss.toFixed(2)} loss)`)
+            : `Ratio Count ${nextRatioM.ratioLossCount}/${ratioCountThreshInd} at Base ($${(p.stake ?? 0.35).toFixed(2)} | -$${newAccumulatedLoss.toFixed(2)} loss)`;
+
           if (isPausedForMarket) {
             setBotStatusMessage(
-              `${vCountIndivTag}[${mDef?.shortName || tradeSymbol} Post-Martingale Paused (${pauseLimit}/${pauseLimit} Losses)]: Paused${virtualCountSwitchedToReal ? ` (Switched to REAL Account)` : isVirtualTrade ? ` (Flat Virtual Stake $${(p.stake ?? 0.35).toFixed(2)})` : ` at Step ${nextStep} (-$${newAccumulatedLoss.toFixed(2)} loss)`}. Bot holding and awaiting next confirmed breakout signal on ${mDef?.shortName || tradeSymbol}${virtualCountSwitchedToReal ? ` (will execute on REAL account starting with DEFAULT BASE STAKE $${p.stake.toFixed(2)})` : ''}...`
+              `${vCountIndivTag}[${mDef?.shortName || tradeSymbol} Post-Martingale Paused (${pauseLimit}/${pauseLimit} Losses)]: Paused${virtualCountSwitchedToReal ? ` (Switched to REAL Account)` : isVirtualTrade ? ` (Flat Virtual Stake $${(p.stake ?? 0.35).toFixed(2)})` : p.ratioRecoveryEnabled ? ` (${ratioIndDesc})` : ` at Step ${nextStep} (-$${newAccumulatedLoss.toFixed(2)} loss)`}. Bot holding and awaiting next confirmed breakout signal on ${mDef?.shortName || tradeSymbol}${virtualCountSwitchedToReal ? ` (will execute on REAL account starting with DEFAULT BASE STAKE $${p.stake.toFixed(2)})` : ''}...`
             );
           } else {
+            const ratioNextActionMsg = ratioLossTransitionM === 'shifted_to_step'
+              ? `Ratio switched to ${ratioStepsInd}-Step Recovery on ${mDef?.shortName || tradeSymbol} → $${nextRecoveryStake.toFixed(2)} stake (-$${newAccumulatedLoss.toFixed(2)} total loss)`
+              : ratioLossTransitionM === 'step_failed_wait_base'
+              ? `Step failed! Reset to base stake ($${(p.stake ?? 0.35).toFixed(2)}) on ${mDef?.shortName || tradeSymbol} — awaiting a win (-$${newAccumulatedLoss.toFixed(2)} total loss)`
+              : `Ratio Count ${nextRatioM.ratioLossCount}/${ratioCountThreshInd} on ${mDef?.shortName || tradeSymbol} ($${(p.stake ?? 0.35).toFixed(2)} base stake | -$${newAccumulatedLoss.toFixed(2)} total loss)`;
             setBotStatusMessage(
-              `${vCountIndivTag}[${mDef?.shortName || tradeSymbol} Loss #${nextCycleLossCount}/${pauseLimit}]: Trade #${contractId} lost (-$${lossStake.toFixed(2)}${finishedTrade.isVirtualTrade ? ' [Simulated]' : ''}). ${virtualCountSwitchedToReal ? `Switched to REAL ACCOUNT! Next trade on ${mDef?.shortName || tradeSymbol} at DEFAULT BASE STAKE ($${p.stake.toFixed(2)}) (${triggerLabelInd})` : isVirtualTrade ? `Next virtual trade at ${triggerLabelInd} ($${(p.stake ?? 0.35).toFixed(2)})` : `Next Martingale Step ${nextStep} on ${mDef?.shortName || tradeSymbol} ($${nextRecoveryStake.toFixed(2)} stake | -$${newAccumulatedLoss.toFixed(2)} total loss)`}...`
+              `${vCountIndivTag}[${mDef?.shortName || tradeSymbol} Loss #${nextCycleLossCount}/${pauseLimit}]: Trade #${contractId} lost (-$${lossStake.toFixed(2)}${finishedTrade.isVirtualTrade ? ' [Simulated]' : ''}). ${virtualCountSwitchedToReal ? `Switched to REAL ACCOUNT! Next trade on ${mDef?.shortName || tradeSymbol} at DEFAULT BASE STAKE ($${p.stake.toFixed(2)}) (${triggerLabelInd})` : isVirtualTrade ? `Next virtual trade at ${triggerLabelInd} ($${(p.stake ?? 0.35).toFixed(2)})` : p.ratioRecoveryEnabled ? ratioNextActionMsg : `Next Martingale Step ${nextStep} on ${mDef?.shortName || tradeSymbol} ($${nextRecoveryStake.toFixed(2)} stake | -$${newAccumulatedLoss.toFixed(2)} total loss)`}...`
             );
           }
 
@@ -5482,7 +6197,7 @@ export default function App() {
                 const nextStakeNow = calculateCurrentStake(undefined, undefined, tradeSymbol);
                 const targetDef = VOLATILITY_MARKETS.find((m) => m.symbol === tradeSymbol) || { name: tradeSymbol, shortName: tradeSymbol };
                 setBotStatusMessage(
-                  `[${targetDef.shortName} ${formatCandleSecondLabel(curGran - 1)} Re-Entry]: Loss settled → Opening next Martingale trade immediately (${chosenType} @ $${nextStakeNow.toFixed(2)})...`
+                  `[${targetDef.shortName} ${formatCandleSecondLabel(curGran - 1)} Re-Entry]: Loss settled → Opening next ${p.ratioRecoveryEnabled ? 'Ratio Recovery' : 'Martingale'} trade immediately (${chosenType} @ $${nextStakeNow.toFixed(2)})...`
                 );
                 executeTradeRef.current(chosenType, nextStakeNow, undefined, tradeSymbol, targetDef.name);
               }, 0);
@@ -5758,12 +6473,46 @@ export default function App() {
           }
         }
 
+        let ratioStatusNote = '';
+        let ratioHandledRealLoss = false;
+        if (p.ratioRecoveryEnabled && !p.inInterModeEnabled && !isTradeRecordVirtual(finishedTrade)) {
+          ratioHandledRealLoss = true;
+          const countToSwitch = Math.max(1, p.ratioRecoveryCountToSwitch ?? 3);
+          const steps = Math.max(1, p.ratioRecoverySteps ?? 3);
+          const payoutPct = p.autoMartingalePayoutPercent || 83;
+          const { nextState: nextRatio, transition: ratioTransition } = computeRatioNextStateOnLoss(
+            getGlobalRatioState(),
+            lossStake,
+            countToSwitch,
+            steps,
+            payoutPct
+          );
+          applyGlobalRatioState(nextRatio);
+          const mirrorStep = nextRatio.isInRatioStepRecovery
+            ? (nextRatio.ratioRecoveryNeedsTriggerWin ? 0 : nextRatio.ratioStepWinStreak)
+            : nextRatio.ratioLossCount;
+          setCurrentMartingaleStep(mirrorStep);
+          currentMartingaleStepRef.current = mirrorStep;
+          setAccumulatedLoss(nextRatio.ratioAccumulatedLoss);
+          accumulatedLossRef.current = nextRatio.ratioAccumulatedLoss;
+          const baseStakeVal = Math.max(0.35, Number((p.stake ?? 0.35).toFixed(2)));
+          if (ratioTransition === 'shifted_to_step') {
+            ratioStatusNote = `[Ratio Recovery → Step Recovery]: Reached ${nextRatio.ratioLossCount}/${countToSwitch} loss count (-$${nextRatio.ratioAccumulatedLoss.toFixed(2)} total loss). Shifted to ${steps}-Step Recovery @ ${payoutPct}% payout → Next stake: $${nextRatio.ratioStepStake.toFixed(2)}.`;
+          } else if (ratioTransition === 'step_failed_wait_base') {
+            ratioStatusNote = `[Ratio Recovery → Reset to Base]: Step recovery trade #${contractId} LOST (-$${lossStake.toFixed(2)}). Total loss updated to -$${nextRatio.ratioAccumulatedLoss.toFixed(2)}. Resetting to base stake ($${baseStakeVal.toFixed(2)}) — awaiting a win to recalculate ${steps}-Step Recovery.`;
+          } else {
+            ratioStatusNote = `[Ratio Recovery Count ${nextRatio.ratioLossCount}/${countToSwitch}]: Trade #${contractId} LOST (-$${lossStake.toFixed(2)}). Total loss: -$${nextRatio.ratioAccumulatedLoss.toFixed(2)}. Staying at base stake ($${baseStakeVal.toFixed(2)}).`;
+          }
+        }
+
         if (isSwitchEngaged || isHookEngaged) {
-          const nextStep = inInterHandledRealLoss
+          const nextStep = (inInterHandledRealLoss || ratioHandledRealLoss)
             ? currentMartingaleStepRef.current
             : Math.max(consecutiveCount, currentMartingaleStepRef.current + 1);
           const newAccumulatedLoss = inInterHandledRealLoss
             ? Math.max(modeAccumulatedLossRef.current, accumulatedLossRef.current)
+            : ratioHandledRealLoss
+            ? ratioAccumulatedLossRef.current
             : Math.max(
                 Number((accumulatedLossRef.current + lossStake).toFixed(2)),
                 cycleLossTotal
@@ -5834,7 +6583,7 @@ export default function App() {
             : wallCandleEpoch;
           const effectiveSettleEpochHS = Math.max(latestCandleEpochHS, wallCandleEpoch);
           const nextFreshEpochHS = secondInCandle <= 5 ? effectiveSettleEpochHS : effectiveSettleEpochHS + granSecHS;
-          if (selectedStrategyRef.current.id !== 'continuous_trade') {
+          if (!isContinuousStyleStrategy(selectedStrategyRef.current.id)) {
             lastExecutedCandleEpochRef.current = secondInCandle > 5 ? effectiveSettleEpochHS : effectiveSettleEpochHS - granSecHS;
             marketLastExecutedCandleEpochRef.current[tradeSymbol] = secondInCandle > 5 ? effectiveSettleEpochHS : effectiveSettleEpochHS - granSecHS;
             minNextSignalCandleEpochRef.current = nextFreshEpochHS;
@@ -5892,10 +6641,12 @@ export default function App() {
               virtualCountLosses: virtualCountLossesRef.current,
               isInModeShiftVirtual: isInModeShiftVirtualRef.current,
               modeShiftVirtualLosses: modeShiftVirtualLossesRef.current,
+              ...getGlobalRatioState(),
             });
 
+            const activeNoteSwitch = ratioStatusNote || inInterModeStatusNote;
             setBotStatusMessage(
-              `${inInterModeStatusNote ? `${inInterModeStatusNote} ` : ''}[Virtual Switch Engaged]: Real trade #${contractId} LOST (-$${lossStake.toFixed(2)}). Hit threshold of ${nextRealLoss}/${curBox} consecutive real loss(es). Switched to VIRTUAL TRADING to protect real capital! The bot will continue scanning markets and trading in virtual until 1 Virtual Win occurs...`
+              `${activeNoteSwitch ? `${activeNoteSwitch} ` : ''}[Virtual Switch Engaged]: Real trade #${contractId} LOST (-$${lossStake.toFixed(2)}). Hit threshold of ${nextRealLoss}/${curBox} consecutive real loss(es). Switched to VIRTUAL TRADING to protect real capital! The bot will continue scanning markets and trading in virtual until 1 Virtual Win occurs...`
             );
             checkTakeProfitAndStopLoss(resolvedSnapshot);
             return;
@@ -5927,14 +6678,223 @@ export default function App() {
               virtualCountLosses: virtualCountLossesRef.current,
               isInModeShiftVirtual: isInModeShiftVirtualRef.current,
               modeShiftVirtualLosses: modeShiftVirtualLossesRef.current,
+              ...getGlobalRatioState(),
             });
 
+            const activeNoteHook = ratioStatusNote || inInterModeStatusNote;
             setBotStatusMessage(
-              `${inInterModeStatusNote ? `${inInterModeStatusNote} ` : ''}[Virtual Hook Engaged]: Real trade #${contractId} LOST (-$${lossStake.toFixed(2)}). Hit threshold of ${nextRealLoss}/${vThreshold} consecutive real loss(es). Switched to VIRTUAL HOOK to protect real capital! The bot will continue scanning markets and trading in virtual until 1 Virtual Win occurs...`
+              `${activeNoteHook ? `${activeNoteHook} ` : ''}[Virtual Hook Engaged]: Real trade #${contractId} LOST (-$${lossStake.toFixed(2)}). Hit threshold of ${nextRealLoss}/${vThreshold} consecutive real loss(es). Switched to VIRTUAL HOOK to protect real capital! The bot will continue scanning markets and trading in virtual until 1 Virtual Win occurs...`
             );
             checkTakeProfitAndStopLoss(resolvedSnapshot);
             return;
           }
+        }
+
+        if (ratioHandledRealLoss) {
+          const isPauseActiveRatio = p.pauseTradeEnabled !== false;
+          const pauseLimitRatio = Math.max(1, p.pauseLossThreshold ?? 2);
+          const nextPhaseLossCountRatio = cycleLossCountRef.current + 1;
+          const currentPhaseNumRatio = currentPhaseRef.current || 1;
+          const tradeSymbolRatio = finishedTrade.symbol || p.symbol;
+          const mDefRatio = VOLATILITY_MARKETS.find((m) => m.symbol === tradeSymbolRatio);
+          const lockedInfoRatio = {
+            symbol: tradeSymbolRatio,
+            symbolName: finishedTrade.symbolName || mDefRatio?.name || tradeSymbolRatio,
+          };
+          const tradeDirRatio = (finishedTrade.contractType === 'PUT' ? 'PUT' : 'CALL') as 'CALL' | 'PUT';
+          lastTradeDirectionRef.current = tradeDirRatio;
+
+          const granSecRatio = Math.max(60, candleGranularityRef.current || 60);
+          const nowSecRatio = Math.floor(Date.now() / 1000);
+          const secondInCandleRatio = nowSecRatio % granSecRatio;
+          const wallCandleEpochRatio = nowSecRatio - secondInCandleRatio;
+          const lossSymCandlesRatio = tradeSymbolRatio === p.symbol ? candlesRef.current : marketCandlesRef.current[tradeSymbolRatio];
+          const latestCandleEpochRatio = lossSymCandlesRatio && lossSymCandlesRatio.length > 0
+            ? lossSymCandlesRatio[lossSymCandlesRatio.length - 1].epoch
+            : wallCandleEpochRatio;
+          const effectiveSettleEpochRatio = Math.max(latestCandleEpochRatio, wallCandleEpochRatio);
+          const nextFreshEpochRatio = secondInCandleRatio <= 5 ? effectiveSettleEpochRatio : effectiveSettleEpochRatio + granSecRatio;
+
+          if (isPauseActiveRatio && nextPhaseLossCountRatio >= pauseLimitRatio) {
+            if (!isContinuousStyleStrategy(selectedStrategyRef.current.id)) {
+              const executedEpochMark = secondInCandleRatio > 5 ? effectiveSettleEpochRatio : effectiveSettleEpochRatio - granSecRatio;
+              lastExecutedCandleEpochRef.current = executedEpochMark;
+              marketLastExecutedCandleEpochRef.current[tradeSymbolRatio] = executedEpochMark;
+            }
+            const nextPhase = currentPhaseNumRatio + 1;
+            setCurrentPhase(nextPhase);
+            currentPhaseRef.current = nextPhase;
+            setCycleLossCount(0);
+            cycleLossCountRef.current = 0;
+            setRecoveryLockedMarket(null);
+            recoveryLockedMarketRef.current = null;
+            pausedFromMarketRef.current = null;
+            setIsPausedAwaitingSignal(true);
+            isPausedAwaitingSignalRef.current = true;
+
+            minNextSignalCandleEpochRef.current = nextFreshEpochRatio;
+            marketMinNextSignalCandleEpochRef.current[tradeSymbolRatio] = nextFreshEpochRatio;
+
+            pendingStructureBreakRef.current = null;
+            marketPendingBreaksRef.current = {};
+
+            if (latestSmcResultRef.current?.structures) {
+              latestSmcResultRef.current.structures.forEach((s) => {
+                if (s.breakTime < nextFreshEpochRatio) {
+                  tradedStructureIdsRef.current.add(s.id);
+                }
+              });
+            }
+            Object.keys(marketSmcRef.current).forEach((sym) => {
+              const smc = marketSmcRef.current[sym];
+              if (smc?.structures) {
+                smc.structures.forEach((s) => {
+                  if (s.breakTime < nextFreshEpochRatio) {
+                    tradedStructureIdsRef.current.add(s.id);
+                  }
+                });
+              }
+            });
+            const checkSymsRatio = multiMarketEnabledRef.current ? selectedMarketsRef.current : [p.symbol];
+            checkSymsRatio.forEach((sym) => {
+              const bgSmc = sym === p.symbol ? latestSmcResultRef.current : marketSmcRef.current[sym];
+              const q =
+                sym === p.symbol && ticksRef.current.length > 0
+                  ? ticksRef.current[ticksRef.current.length - 1].quote
+                  : marketTicksRef.current[sym]?.quote;
+              if (bgSmc && q !== undefined && q !== null) {
+                if (bgSmc.activeSwingHigh && q >= bgSmc.activeSwingHigh.price) {
+                  tradedStructureIdsRef.current.add(`${sym}-swing-high-${bgSmc.activeSwingHigh.time}-${bgSmc.activeSwingHigh.price.toFixed(4)}`);
+                  tradedStructureIdsRef.current.add(`live-break-high-${sym}-${bgSmc.activeSwingHigh.time}-${bgSmc.activeSwingHigh.price.toFixed(4)}`);
+                }
+                if (bgSmc.activeSwingLow && q <= bgSmc.activeSwingLow.price) {
+                  tradedStructureIdsRef.current.add(`${sym}-swing-low-${bgSmc.activeSwingLow.time}-${bgSmc.activeSwingLow.price.toFixed(4)}`);
+                  tradedStructureIdsRef.current.add(`live-break-low-${sym}-${bgSmc.activeSwingLow.time}-${bgSmc.activeSwingLow.price.toFixed(4)}`);
+                }
+              }
+            });
+
+            autoRecoveryStorage.saveMartingaleState({
+              currentMartingaleStep: currentMartingaleStepRef.current,
+              cycleLossCount: 0,
+              isPausedAwaitingSignal: true,
+              recoveryLockedMarket: null,
+              startingBalance: startingBalanceRef.current,
+              accumulatedLoss: accumulatedLossRef.current,
+              currentPhase: nextPhase,
+              currentMode: 0,
+              defaultModeLossCount: 0,
+              inModeLossCount: 0,
+              modeFirstStake: 0,
+              modeAccumulatedLoss: 0,
+              isInVirtualHook: isInVirtualHookRef.current,
+              virtualHookLossCount: virtualHookLossCountRef.current,
+              isInVirtualCount: isInVirtualCountRef.current,
+              virtualCountLosses: virtualCountLossesRef.current,
+              isInModeShiftVirtual: false,
+              modeShiftVirtualLosses: 0,
+              isInVirtualShift: isInVirtualShiftRef.current,
+              virtualShiftRealLosses: virtualShiftRealLossesRef.current,
+              virtualShiftLossCount: virtualShiftLossCountRef.current,
+              ...getGlobalRatioState(),
+            });
+
+            const nextStakeOnResumeRatio = calculateCurrentStake();
+            const resumeDescRatio = isInVirtualShiftRef.current
+              ? `Virtual Shift ($${nextStakeOnResumeRatio.toFixed(2)} base stake)`
+              : `Ratio Recovery ($${nextStakeOnResumeRatio.toFixed(2)} stake)`;
+            const shiftRatioNote = virtualShiftTriggeredNow
+              ? ` [Virtual Shift Engaged (${virtualShiftRealLossesRef.current}/${Math.max(1, p.virtualShiftThreshold ?? 3)} Real Losses)]: Shifted to VIRTUAL until 1 Virtual Win!`
+              : '';
+            setBotStatusMessage(
+              `${ratioStatusNote}${shiftRatioNote} [Post-Martingale Limit Reached (${pauseLimitRatio}/${pauseLimitRatio} Losses)]: Paused next-candle re-entry. Awaiting a NEW Break of Structure or CHoCH signal from any volatility to resume ${resumeDescRatio}...`
+            );
+            checkTakeProfitAndStopLoss(resolvedSnapshot);
+            return;
+          }
+
+          if (isPauseActiveRatio) {
+            setCycleLossCount(nextPhaseLossCountRatio);
+            cycleLossCountRef.current = nextPhaseLossCountRatio;
+            setRecoveryLockedMarket(lockedInfoRatio);
+            recoveryLockedMarketRef.current = lockedInfoRatio;
+          } else {
+            setCycleLossCount(0);
+            cycleLossCountRef.current = 0;
+            setRecoveryLockedMarket(null);
+            recoveryLockedMarketRef.current = null;
+          }
+          setIsPausedAwaitingSignal(false);
+          isPausedAwaitingSignalRef.current = false;
+          pausedFromMarketRef.current = null;
+
+          autoRecoveryStorage.saveMartingaleState({
+            currentMartingaleStep: currentMartingaleStepRef.current,
+            cycleLossCount: cycleLossCountRef.current,
+            isPausedAwaitingSignal: false,
+            recoveryLockedMarket: recoveryLockedMarketRef.current,
+            startingBalance: startingBalanceRef.current,
+            accumulatedLoss: accumulatedLossRef.current,
+            currentPhase: currentPhaseNumRatio,
+            currentMode: 0,
+            defaultModeLossCount: 0,
+            inModeLossCount: 0,
+            modeFirstStake: 0,
+            modeAccumulatedLoss: 0,
+            isInVirtualHook: isInVirtualHookRef.current,
+            virtualHookLossCount: virtualHookLossCountRef.current,
+            isInVirtualShift: isInVirtualShiftRef.current,
+            virtualShiftRealLosses: virtualShiftRealLossesRef.current,
+            virtualShiftLossCount: virtualShiftLossCountRef.current,
+            isInVirtualCount: isInVirtualCountRef.current,
+            virtualCountLosses: virtualCountLossesRef.current,
+            isInModeShiftVirtual: false,
+            modeShiftVirtualLosses: 0,
+            ...getGlobalRatioState(),
+          });
+
+          const shiftRatioInlineNote = virtualShiftTriggeredNow
+            ? ` [Virtual Shift Engaged (${virtualShiftRealLossesRef.current}/${Math.max(1, p.virtualShiftThreshold ?? 3)} Real Losses)]: Switching to VIRTUAL ($${(p.stake ?? 0.35).toFixed(2)}) until 1 Virtual Win!`
+            : '';
+          setBotStatusMessage(
+            isPauseActiveRatio
+              ? `[Attempt ${nextPhaseLossCountRatio}/${pauseLimitRatio} Lost] ${ratioStatusNote}${shiftRatioInlineNote}`
+              : `${ratioStatusNote}${shiftRatioInlineNote}`
+          );
+
+          const stoppedRatioByTpSl = checkTakeProfitAndStopLoss(resolvedSnapshot);
+          if (!stoppedRatioByTpSl && isAutoTradingRef.current && selectedStrategyRef.current.id === 'smc_structure_confluence' && !isPausedAwaitingSignalRef.current) {
+            const reentrySym = finishedTrade.symbol || p.symbol;
+            const reentryDir = tradeDirRatio;
+            const curSecInCandleRatio = Math.floor(Date.now() / 1000) % granSecRatio;
+            if (curSecInCandleRatio >= (granSecRatio - 2) || curSecInCandleRatio <= 3) {
+              pending59sReentryMarketsRef.current.add(reentrySym);
+              bgSetTimeout(() => {
+                pending59sReentryMarketsRef.current.delete(reentrySym);
+                if (!isAutoTradingRef.current || selectedStrategyRef.current.id !== 'smc_structure_confluence' || isPausedAwaitingSignalRef.current) return;
+                if (checkTakeProfitAndStopLoss(tradeRecordsRef.current)) return;
+                if (activeTradeRef.current || activeTradesRef.current.size > 0 || isExecutingTradeRef.current || isTradePendingRef.current) return;
+                marketPendingBreaksRef.current[reentrySym] = null;
+                if (reentrySym === paramsRef.current.symbol) pendingStructureBreakRef.current = null;
+                const curSec = Math.floor(Date.now() / 1000);
+                const curGran = Math.max(60, candleGranularityRef.current || 60);
+                const curRem = curSec % curGran;
+                const wallEpoch = curRem <= 3 ? (curSec - curRem - curGran) : (curSec - curRem);
+                lastExecutedCandleEpochRef.current = wallEpoch;
+                marketLastExecutedCandleEpochRef.current[reentrySym] = wallEpoch;
+                const smcNow = reentrySym === paramsRef.current.symbol ? latestSmcResultRef.current : marketSmcRef.current[reentrySym];
+                const trendDir = smcNow?.currentTrend === 'BEARISH' ? 'PUT' : (smcNow?.currentTrend === 'BULLISH' ? 'CALL' : null);
+                const chosenType: 'CALL' | 'PUT' = trendDir || reentryDir || lastTradeDirectionRef.current || 'CALL';
+                const nextStakeNow = calculateCurrentStake();
+                const targetDef = VOLATILITY_MARKETS.find((m) => m.symbol === reentrySym) || { name: reentrySym, shortName: reentrySym };
+                setBotStatusMessage(
+                  `[${targetDef.shortName} ${formatCandleSecondLabel(curGran - 1)} Re-Entry]: Loss settled → Opening Ratio Recovery trade immediately (${chosenType} @ $${nextStakeNow.toFixed(2)})...`
+                );
+                executeTradeRef.current(chosenType, nextStakeNow, undefined, reentrySym, targetDef.name);
+              }, 0);
+            }
+          }
+          return;
         }
 
         if (inInterHandledRealLoss) {
@@ -5966,7 +6926,7 @@ export default function App() {
           const nextFreshEpochInInter = secondInCandleInInter <= 5 ? effectiveSettleEpochInInter : effectiveSettleEpochInInter + granSecInInter;
 
           if (isPauseActiveInInter && nextPhaseLossCountInInter >= pauseLimitInInter) {
-            if (selectedStrategyRef.current.id !== 'continuous_trade') {
+            if (!isContinuousStyleStrategy(selectedStrategyRef.current.id)) {
               const executedEpochMark = secondInCandleInInter > 5 ? effectiveSettleEpochInInter : effectiveSettleEpochInInter - granSecInInter;
               lastExecutedCandleEpochRef.current = executedEpochMark;
               marketLastExecutedCandleEpochRef.current[tradeSymbolInInter] = executedEpochMark;
@@ -6229,6 +7189,7 @@ export default function App() {
               startingBalance: startingBalanceRef.current,
               accumulatedLoss: newAccumulatedLoss,
               currentPhase: currentPhaseRef.current,
+              ...getGlobalRatioState(),
             });
 
             setBotStatusMessage(
@@ -6261,6 +7222,7 @@ export default function App() {
               startingBalance: startingBalanceRef.current,
               accumulatedLoss: 0,
               currentPhase: 1,
+              ...getGlobalRatioState(),
             });
 
             setBotStatusMessage(
@@ -6298,7 +7260,7 @@ export default function App() {
 
         if (isPauseActive && nextPhaseLossCount >= pauseLimit) {
           // Reached the Post-Martingale pause limit (e.g. 1/1 or 2/2 losses) across virtual or real trades!
-          if (selectedStrategyRef.current.id !== 'continuous_trade') {
+          if (!isContinuousStyleStrategy(selectedStrategyRef.current.id)) {
             const executedEpochMark = secondInCandle > 5 ? effectiveSettleEpoch : effectiveSettleEpoch - granSecStd;
             lastExecutedCandleEpochRef.current = executedEpochMark;
             marketLastExecutedCandleEpochRef.current[tradeSymbol] = executedEpochMark;
@@ -6381,6 +7343,7 @@ export default function App() {
             isInVirtualShift: isInVirtualShiftRef.current,
             virtualShiftRealLosses: virtualShiftRealLossesRef.current,
             virtualShiftLossCount: virtualShiftLossCountRef.current,
+            ...getGlobalRatioState(),
           });
 
           const modeVThresh = Math.max(1, p.inInterModeVirtualCountThreshold ?? 2);
@@ -6463,6 +7426,7 @@ export default function App() {
             isInVirtualShift: isInVirtualShiftRef.current,
             virtualShiftRealLosses: virtualShiftRealLossesRef.current,
             virtualShiftLossCount: virtualShiftLossCountRef.current,
+            ...getGlobalRatioState(),
           });
 
           const recoveryModeText = p.autoMartingaleEnabled
@@ -7624,26 +8588,64 @@ export default function App() {
     []
   );
 
-  // Continuous Trade Strategy Execution Engine:
-  // - Executes every 1-minute candle at 59 seconds
-  // - Settles at 59 seconds
-  // - Direction is dictated by latest Change of Character (CHoCH):
-  //   Bullish CHoCH -> Continuous BUY (CALL) every candle until Bearish CHoCH
-  //   Bearish CHoCH -> Continuous SELL (PUT) every candle until Bullish CHoCH
-  // - Respects Post-Martingale pause, Multi-Market lock, Virtual Count, and Auto-Martingale loss recovery
-  // Continuous Trade Strategy Execution Engine:
-  // - Executes every candle at 59 seconds
-  // - At 59 seconds:
-  //   1. Settles any completed running trade at 59 seconds:
-  //      - If WON: next trade executes with default/base stake (e.g. 0.35)
-  //      - If LOST: next trade applies Martingale (multiplies stake / loss recovery)
-  //   2. Direction is dictated by latest Change of Character (CHoCH):
-  //      Bullish CHoCH -> Continuous BUY (CALL) every candle until Bearish CHoCH
-  //      Bearish CHoCH -> Continuous SELL (PUT) every candle until Bullish CHoCH
+  // Helper for Switch Pattern strategy: trades in the live Bull/Bear candle direction
+  // - Bull candle (close > open) -> BUY ('CALL')
+  // - Bear candle (close < open) -> SELL ('PUT')
+  const getSwitchPatternDirection = useCallback(
+    (sym: string, targetCandleEpoch?: number): 'CALL' | 'PUT' => {
+      const candlesList =
+        sym === paramsRef.current.symbol ? candlesRef.current : marketCandlesRef.current[sym];
+      const liveQuote =
+        sym === paramsRef.current.symbol && ticksRef.current.length > 0
+          ? ticksRef.current[ticksRef.current.length - 1].quote
+          : marketTicksRef.current[sym]?.quote;
+
+      if (candlesList && candlesList.length > 0) {
+        const latest = candlesList[candlesList.length - 1];
+        let candleToRead = latest;
+        let candleIdx = candlesList.length - 1;
+        if (typeof targetCandleEpoch === 'number' && targetCandleEpoch > 0) {
+          for (let i = candlesList.length - 1; i >= 0; i--) {
+            if (candlesList[i].epoch === targetCandleEpoch) {
+              candleToRead = candlesList[i];
+              candleIdx = i;
+              break;
+            }
+          }
+        }
+        const effectiveClose =
+          candleToRead.epoch === latest.epoch && typeof liveQuote === 'number'
+            ? liveQuote
+            : candleToRead.close;
+        const diff = effectiveClose - candleToRead.open;
+        if (diff > 0) return 'CALL';
+        if (diff < 0) return 'PUT';
+
+        // Doji / zero delta tie-breaker: check previous candle body before cached direction
+        for (let j = candleIdx - 1; j >= 0; j--) {
+          const prevDiff = candlesList[j].close - candlesList[j].open;
+          if (prevDiff > 0) return 'CALL';
+          if (prevDiff < 0) return 'PUT';
+        }
+      }
+
+      return continuousDirectionRef.current[sym] || lastTradeDirectionRef.current || 'CALL';
+    },
+    []
+  );
+
+  // Continuous Trade & Switch Pattern Execution Engine:
+  // - Executes every candle close at 59s (or granSec - 1)
+  // - Settles running trades at 59s and immediately places next trade
+  // - Continuous Trade follows latest CHoCH direction; Switch Pattern follows live Bull/Bear candle direction
+  // - Respects all settings: Stake, Multiplier, Auto-Martingale, In-Mode & Steps, Ratio Recovery, Post-Martingale, Multi-Market, Virtual modes
   const checkAndExecuteContinuousTrade = useCallback(
     async (smcInput?: SmcAnalysisResult | null) => {
       if (!isAutoTradingRef.current) return;
-      if (selectedStrategyRef.current.id !== 'continuous_trade') return;
+      const activeStrategyId = selectedStrategyRef.current.id;
+      if (!isContinuousStyleStrategy(activeStrategyId)) return;
+      const isSwitchPattern = activeStrategyId === 'switch_pattern';
+      const stratTag = isSwitchPattern ? 'Switch Pattern' : 'Continuous Trade';
 
       const isIndiv = individualMultiMarketEnabledRef.current;
       const granSec = Math.max(60, candleGranularityRef.current || 60);
@@ -7688,24 +8690,28 @@ export default function App() {
         isGraceCatchUpWindow &&
         targetSymbols.some((sym) => (continuousCandleEpochTradedRef.current[sym] || 0) < prevCandleEpoch);
 
-      // Continuous Trade executes strictly at candle close trigger (59s for 1m, 4m 59s for 5m, with 0..3s catch-up if OS sleep delayed while minimized)
+      // Executes strictly at candle close trigger (59s for 1m, 4m 59s for 5m, with 0..3s catch-up if OS sleep delayed while minimized)
       if (secondInCandle < triggerSec && !hasPendingContinuousCandle && !hasMissedPrevContinuousCandle) {
         const secToTrigger = Math.max(0, triggerSec - secondInCandle);
         if (isIndiv && isMulti) {
           const openCnt = activeTradesRef.current.size;
           const maxConcurrent = Math.max(1, paramsRef.current.maxConcurrentTrades || 1);
           setBotStatusMessage(
-            `[Continuous Trade Individual (${openCnt}/${maxConcurrent} Running) | ${targetSymbols.length} Markets]: Waiting for Candle ${triggerLabel} (in ${formatCandleSecondLabel(secToTrigger)})...`
+            `[${stratTag} Individual (${openCnt}/${maxConcurrent} Running) | ${targetSymbols.length} Markets]: Waiting for Candle ${triggerLabel} (in ${formatCandleSecondLabel(secToTrigger)})...`
           );
           return;
         }
         const sym = targetSymbols[0] || paramsRef.current.symbol;
         const mDef = VOLATILITY_MARKETS.find((m) => m.symbol === sym);
-        const dir = getLatestChochDirection(sym, smcInput);
-        const dirLabel = dir === 'CALL' ? 'BUY (Bullish CHoCH)' : 'SELL (Bearish CHoCH)';
+        const dir = isSwitchPattern
+          ? getSwitchPatternDirection(sym)
+          : getLatestChochDirection(sym, smcInput);
+        const dirLabel = isSwitchPattern
+          ? (dir === 'CALL' ? 'BUY (Bull Candle)' : 'SELL (Bear Candle)')
+          : (dir === 'CALL' ? 'BUY (Bullish CHoCH)' : 'SELL (Bearish CHoCH)');
 
         setBotStatusMessage(
-          `[Continuous Trade | ${mDef?.shortName || sym}]: Current direction: ${dirLabel}. Waiting for Candle ${triggerLabel} (in ${formatCandleSecondLabel(secToTrigger)})...`
+          `[${stratTag} | ${mDef?.shortName || sym}]: Current direction: ${dirLabel}. Waiting for Candle ${triggerLabel} (in ${formatCandleSecondLabel(secToTrigger)})...`
         );
         return;
       }
@@ -7747,7 +8753,7 @@ export default function App() {
           continue; // Already placed trade for this 59s candle
         }
 
-        // Respect Post-Martingale pause in Continuous Trade: skip if currently paused awaiting a new candle signal
+        // Respect Post-Martingale pause: skip if currently paused awaiting a new candle signal
         const isPausedBeforeContinuous = isIndiv
           ? Boolean(marketMartingaleStatesRef.current[sym]?.isPausedAwaitingSignal)
           : Boolean(isPausedAwaitingSignalRef.current);
@@ -7758,7 +8764,7 @@ export default function App() {
           delete pendingContinuousCandleRef.current[sym];
           const pauseLim = paramsRef.current.pauseLossThreshold ?? 2;
           setBotStatusMessage(
-            `[Continuous Trade | ${mDef.shortName}]: Post-Martingale Paused (${pauseLim}/${pauseLim} Losses). Awaiting next candle signal...`
+            `[${stratTag} | ${mDef.shortName}]: Post-Martingale Paused (${pauseLim}/${pauseLim} Losses). Awaiting next candle signal...`
           );
           continue;
         }
@@ -7823,7 +8829,7 @@ export default function App() {
             delete pendingContinuousCandleRef.current[sym];
             const pauseLim = paramsRef.current.pauseLossThreshold ?? 2;
             setBotStatusMessage(
-              `[Continuous Trade | ${mDef.shortName}]: Post-Martingale Paused (${pauseLim}/${pauseLim} Losses). Holding & awaiting next candle signal...`
+              `[${stratTag} | ${mDef.shortName}]: Post-Martingale Paused (${pauseLim}/${pauseLim} Losses). Holding & awaiting next candle signal...`
             );
             continue;
           }
@@ -7844,28 +8850,33 @@ export default function App() {
             isModeShiftVActiveAfterSettle ||
             isShiftActiveAfterSettle;
 
-          if (p.inInterModeEnabled && !isRunningVirtual && !isAnyCountActiveAfterSettle) {
+          if ((p.inInterModeEnabled || p.ratioRecoveryEnabled) && !isRunningVirtual && !isAnyCountActiveAfterSettle) {
             nextStake = calculateCurrentStake(undefined, undefined, sym);
+            if (p.ratioRecoveryEnabled) {
+              setBotStatusMessage(
+                `[${stratTag} ${triggerLabel} | ${mDef.shortName}]: ${wasWon ? 'Settled WON' : `Settled LOSS (-$${(runningTrade.stake || 0.35).toFixed(2)})`} — Ratio Recovery opening next ${triggerLabel} trade ($${nextStake.toFixed(2)})...`
+              );
+            }
           } else if (wasWon) {
             if (!isRunningVirtual) {
               // Real trade WON at 59s: use default base stake!
               nextStake = p.stake ?? 0.35;
               setBotStatusMessage(
-                `[Continuous Trade ${triggerLabel} | ${mDef.shortName}]: Trade WON at ${triggerLabel}! Continuing with default stake ($${nextStake.toFixed(2)})...`
+                `[${stratTag} ${triggerLabel} | ${mDef.shortName}]: Trade WON at ${triggerLabel}! Continuing with default stake ($${nextStake.toFixed(2)})...`
               );
             } else {
               nextStake = calculateCurrentStake(undefined, undefined, sym);
               if (Boolean(p.virtualShiftEnabled) && !isInVirtualShiftRef.current) {
                 setBotStatusMessage(
-                  `[Continuous Trade ${triggerLabel} | ${mDef.shortName}]: Virtual Shift WON (+$0.00 Real Impact)! Resuming REAL ACCOUNT with armed stake: $${nextStake.toFixed(2)}.`
+                  `[${stratTag} ${triggerLabel} | ${mDef.shortName}]: Virtual Shift WON (+$0.00 Real Impact)! Resuming REAL ACCOUNT with armed stake: $${nextStake.toFixed(2)}.`
                 );
               } else if (isModeShiftVActiveAfterSettle) {
                 setBotStatusMessage(
-                  `[Continuous Trade ${triggerLabel} | ${mDef.shortName}]: Mode ${currentModeRef.current} Virtual trade WON (+$0.00 Real Impact). Continuing Mode ${currentModeRef.current} Virtual Count (${modeShiftVirtualLossesRef.current}/${Math.max(1, p.inInterModeVirtualCountThreshold ?? 2)}). Next stake: $${nextStake.toFixed(2)}.`
+                  `[${stratTag} ${triggerLabel} | ${mDef.shortName}]: Mode ${currentModeRef.current} Virtual trade WON (+$0.00 Real Impact). Continuing Mode ${currentModeRef.current} Virtual Count (${modeShiftVirtualLossesRef.current}/${Math.max(1, p.inInterModeVirtualCountThreshold ?? 2)}). Next stake: $${nextStake.toFixed(2)}.`
                 );
               } else {
                 setBotStatusMessage(
-                  `[Continuous Trade ${triggerLabel} | ${mDef.shortName}]: Virtual trade WON (+$0.00 Real Impact). Continuing on Virtual Count (${virtualCountLossesRef.current}/${Math.max(1, p.virtualCountThreshold ?? 3)}). Next stake: $${nextStake.toFixed(2)}.`
+                  `[${stratTag} ${triggerLabel} | ${mDef.shortName}]: Virtual trade WON (+$0.00 Real Impact). Continuing on Virtual Count (${virtualCountLossesRef.current}/${Math.max(1, p.virtualCountThreshold ?? 3)}). Next stake: $${nextStake.toFixed(2)}.`
                 );
               }
             }
@@ -7874,7 +8885,7 @@ export default function App() {
             if (isRunningVirtual && isShiftActiveAfterSettle) {
               nextStake = p.stake ?? 0.35;
               setBotStatusMessage(
-                `[Continuous Trade ${triggerLabel} | ${mDef.shortName}]: Virtual Shift Loss #${virtualShiftLossCountRef.current}. Staying in Virtual ($${nextStake.toFixed(2)}) until 1 Virtual Win occurs.`
+                `[${stratTag} ${triggerLabel} | ${mDef.shortName}]: Virtual Shift Loss #${virtualShiftLossCountRef.current}. Staying in Virtual ($${nextStake.toFixed(2)}) until 1 Virtual Win occurs.`
               );
             } else if (isRunningVirtual && Boolean(p.inInterModeEnabled && p.inInterModeVirtualCountEnabled) && currentModeRef.current >= 1) {
               const modeVThresh = Math.max(1, p.inInterModeVirtualCountThreshold ?? 2);
@@ -7882,11 +8893,11 @@ export default function App() {
               nextStake = calculateCurrentStake(undefined, undefined, sym);
               if (!isInModeShiftVirtualRef.current) {
                 setBotStatusMessage(
-                  `[Continuous Trade ${triggerLabel} | ${mDef.shortName}]: Mode ${currentModeRef.current} Virtual Count reached ${curModeVCount}/${modeVThresh} losses! Switched to REAL ACCOUNT -> Next stake: $${nextStake.toFixed(2)}.`
+                  `[${stratTag} ${triggerLabel} | ${mDef.shortName}]: Mode ${currentModeRef.current} Virtual Count reached ${curModeVCount}/${modeVThresh} losses! Switched to REAL ACCOUNT -> Next stake: $${nextStake.toFixed(2)}.`
                 );
               } else {
                 setBotStatusMessage(
-                  `[Continuous Trade ${triggerLabel} | ${mDef.shortName}]: Mode ${currentModeRef.current} Virtual loss ${curModeVCount}/${modeVThresh}. Next stake: $${nextStake.toFixed(2)}.`
+                  `[${stratTag} ${triggerLabel} | ${mDef.shortName}]: Mode ${currentModeRef.current} Virtual loss ${curModeVCount}/${modeVThresh}. Next stake: $${nextStake.toFixed(2)}.`
                 );
               }
             } else if (isRunningVirtual && Boolean(p.virtualCountEnabled)) {
@@ -7895,11 +8906,11 @@ export default function App() {
               nextStake = calculateCurrentStake(undefined, undefined, sym);
               if (!isInVirtualCountRef.current) {
                 setBotStatusMessage(
-                  `[Continuous Trade ${triggerLabel} | ${mDef.shortName}]: Virtual Count reached ${curCount}/${threshold} losses! Switched to REAL ACCOUNT -> Next stake: $${nextStake.toFixed(2)}.`
+                  `[${stratTag} ${triggerLabel} | ${mDef.shortName}]: Virtual Count reached ${curCount}/${threshold} losses! Switched to REAL ACCOUNT -> Next stake: $${nextStake.toFixed(2)}.`
                 );
               } else {
                 setBotStatusMessage(
-                  `[Continuous Trade ${triggerLabel} | ${mDef.shortName}]: Virtual loss ${curCount}/${threshold}. Next stake: $${nextStake.toFixed(2)}.`
+                  `[${stratTag} ${triggerLabel} | ${mDef.shortName}]: Virtual loss ${curCount}/${threshold}. Next stake: $${nextStake.toFixed(2)}.`
                 );
               }
             } else {
@@ -7918,8 +8929,8 @@ export default function App() {
               }
               setBotStatusMessage(
                 isShiftActiveAfterSettle
-                  ? `[Continuous Trade ${triggerLabel} | ${mDef.shortName}]: Shifted to VIRTUAL (${virtualShiftRealLossesRef.current}/${Math.max(1, p.virtualShiftThreshold ?? 3)} Real Losses). Executing at ${triggerLabel} in Virtual ($${nextStake.toFixed(2)}) until 1 Virtual Win.`
-                  : `[Continuous Trade ${triggerLabel} | ${mDef.shortName}]: Settled LOSS (-$${(runningTrade.stake || 0.35).toFixed(2)}). Opening next ${triggerLabel} trade with $${nextStake.toFixed(2)}.`
+                  ? `[${stratTag} ${triggerLabel} | ${mDef.shortName}]: Shifted to VIRTUAL (${virtualShiftRealLossesRef.current}/${Math.max(1, p.virtualShiftThreshold ?? 3)} Real Losses). Executing at ${triggerLabel} in Virtual ($${nextStake.toFixed(2)}) until 1 Virtual Win.`
+                  : `[${stratTag} ${triggerLabel} | ${mDef.shortName}]: Settled LOSS (-$${(runningTrade.stake || 0.35).toFixed(2)}). Opening next ${triggerLabel} trade with $${nextStake.toFixed(2)}.`
               );
             }
           }
@@ -7938,8 +8949,13 @@ export default function App() {
           const isRecentVirtual = recentTrade ? (isVirtualSystemActive && isTradeRecordVirtual(recentTrade)) : false;
           const isRecentWon = recentTrade && (recentTrade.status === 'won' || (recentTrade.profit ?? 0) > 0);
 
-          if (p.inInterModeEnabled && !isRecentVirtual && !isAnyCountActive) {
+          if ((p.inInterModeEnabled || p.ratioRecoveryEnabled) && !isRecentVirtual && !isAnyCountActive) {
             nextStake = calculateCurrentStake(undefined, undefined, sym);
+            if (p.ratioRecoveryEnabled) {
+              setBotStatusMessage(
+                `[${stratTag} ${triggerLabel} | ${mDef.shortName}]: Ratio Recovery executing at ${triggerLabel} ($${nextStake.toFixed(2)})...`
+              );
+            }
           } else if (isRecentVirtual) {
             nextStake = isAnyCountActive ? (p.stake ?? 0.35) : calculateCurrentStake(undefined, undefined, sym);
             const countLabel = isShiftActiveNow
@@ -7950,12 +8966,12 @@ export default function App() {
               ? 'Virtual count active'
               : 'Real account active';
             setBotStatusMessage(
-              `[Continuous Trade ${triggerLabel} | ${mDef.shortName}]: Prior trade was virtual. ${countLabel} -> Executing at ${triggerLabel} ($${nextStake.toFixed(2)}).`
+              `[${stratTag} ${triggerLabel} | ${mDef.shortName}]: Prior trade was virtual. ${countLabel} -> Executing at ${triggerLabel} ($${nextStake.toFixed(2)}).`
             );
           } else if (!recentTrade || isRecentWon) {
             nextStake = p.stake ?? 0.35;
             setBotStatusMessage(
-              `[Continuous Trade ${triggerLabel} | ${mDef.shortName}]: Settled WON. Executing next ${triggerLabel} trade with default stake ($${nextStake.toFixed(2)})...`
+              `[${stratTag} ${triggerLabel} | ${mDef.shortName}]: Settled WON. Executing next ${triggerLabel} trade with default stake ($${nextStake.toFixed(2)})...`
             );
           } else {
             if (isAnyCountActive) {
@@ -7972,8 +8988,8 @@ export default function App() {
             }
             setBotStatusMessage(
               isShiftActiveNow
-                ? `[Continuous Trade ${triggerLabel} | ${mDef.shortName}]: Virtual Shift Active (${virtualShiftRealLossesRef.current}/${Math.max(1, p.virtualShiftThreshold ?? 3)} Real Losses). Executing at ${triggerLabel} in Virtual ($${nextStake.toFixed(2)}) until 1 Virtual Win.`
-                : `[Continuous Trade ${triggerLabel} | ${mDef.shortName}]: Settled LOSS (-$${(recentTrade.stake || 0.35).toFixed(2)}). Executing next ${triggerLabel} trade with $${nextStake.toFixed(2)}.`
+                ? `[${stratTag} ${triggerLabel} | ${mDef.shortName}]: Virtual Shift Active (${virtualShiftRealLossesRef.current}/${Math.max(1, p.virtualShiftThreshold ?? 3)} Real Losses). Executing at ${triggerLabel} in Virtual ($${nextStake.toFixed(2)}) until 1 Virtual Win.`
+                : `[${stratTag} ${triggerLabel} | ${mDef.shortName}]: Settled LOSS (-$${(recentTrade.stake || 0.35).toFixed(2)}). Executing next ${triggerLabel} trade with $${nextStake.toFixed(2)}.`
             );
           }
         }
@@ -7992,18 +9008,26 @@ export default function App() {
           }
         }
 
-        // Direction dictated by latest Change of Character (CHoCH)
-        const chosenDirection = getLatestChochDirection(sym, smcInput);
+        // Direction dictated by Switch Pattern (Bull/Bear Candle) or Continuous Trade (CHoCH)
+        const chosenDirection = isSwitchPattern
+          ? getSwitchPatternDirection(sym, effectiveCandleEpoch)
+          : getLatestChochDirection(sym, smcInput);
         const prevDirection = continuousDirectionRef.current[sym];
 
         if (prevDirection && prevDirection !== chosenDirection) {
-          setBotStatusMessage(
-            `[Continuous Trade CHoCH Shift]: ${mDef.shortName} flipped from ${prevDirection === 'CALL' ? 'BUY' : 'SELL'} to ${chosenDirection === 'CALL' ? 'BUY (Bullish CHoCH)' : 'SELL (Bearish CHoCH)'}! Placing new trade at ${triggerLabel}.`
-          );
+          if (isSwitchPattern) {
+            setBotStatusMessage(
+              `[Switch Pattern Candle Flip]: ${mDef.shortName} changed from ${prevDirection === 'CALL' ? 'BULL (Buy)' : 'BEAR (Sell)'} to ${chosenDirection === 'CALL' ? 'BULL (Buy)' : 'BEAR (Sell)'}! Switching trade at ${triggerLabel}.`
+            );
+          } else {
+            setBotStatusMessage(
+              `[Continuous Trade CHoCH Shift]: ${mDef.shortName} flipped from ${prevDirection === 'CALL' ? 'BUY' : 'SELL'} to ${chosenDirection === 'CALL' ? 'BUY (Bullish CHoCH)' : 'SELL (Bearish CHoCH)'}! Placing new trade at ${triggerLabel}.`
+            );
+          }
         }
         continuousDirectionRef.current[sym] = chosenDirection;
 
-        // Mark candle epoch as executed for Continuous Trade
+        // Mark candle epoch as executed
         continuousCandleEpochTradedRef.current[sym] = effectiveCandleEpoch;
         delete pendingContinuousCandleRef.current[sym];
         if (!isIndiv) {
@@ -8022,7 +9046,7 @@ export default function App() {
           setIsTradePending(false);
         }
 
-        // Execute the next continuous trade at 59 seconds
+        // Execute the next candle trade at 59 seconds (or granSec - 1)
         executeTrade(chosenDirection, nextStake, undefined, sym, mDef.name);
 
         if (!isIndiv) {
@@ -8030,14 +9054,14 @@ export default function App() {
         }
       }
     },
-    [calculateCurrentStake, executeTrade, getLatestChochDirection, getTradeTargetSettleSec, isAwaitingBrokerSettlement, isTradeRecordVirtual, settleOpenTrade]
+    [calculateCurrentStake, executeTrade, getLatestChochDirection, getSwitchPatternDirection, getTradeTargetSettleSec, isAwaitingBrokerSettlement, isTradeRecordVirtual, settleOpenTrade]
   );
 
   const triggerPostSettlementExecution = useCallback(
     (sym?: string) => {
       if (!isAutoTradingRef.current) return;
 
-      if (selectedStrategyRef.current.id === 'continuous_trade') {
+      if (isContinuousStyleStrategy(selectedStrategyRef.current.id)) {
         if (isAwaitingBrokerSettlement(sym)) return;
         checkAndExecuteContinuousTrade();
         return;
@@ -8102,10 +9126,8 @@ export default function App() {
   // Evaluate strategy and execute next trade in auto mode
   const evaluateAndTriggerAutoStrategy = useCallback(() => {
     const strategy = selectedStrategyRef.current;
-    const currentTicks = ticksRef.current;
-    let chosenType: 'CALL' | 'PUT' | 'DIGITEVEN' | 'DIGITODD' = strategy.defaultContractType;
 
-    if (strategy.id === 'continuous_trade') {
+    if (isContinuousStyleStrategy(strategy.id)) {
       checkAndExecuteContinuousTrade();
       return;
     }
@@ -8115,40 +9137,7 @@ export default function App() {
       return;
     }
 
-    if (strategy.id === 'consecutive_ticks_trend' && currentTicks.length >= 4) {
-      const last4 = currentTicks.slice(-4);
-      const is3Up = last4[3].quote > last4[2].quote && last4[2].quote > last4[1].quote && last4[1].quote > last4[0].quote;
-      const is3Down = last4[3].quote < last4[2].quote && last4[2].quote < last4[1].quote && last4[1].quote < last4[0].quote;
-
-      if (is3Up) {
-        chosenType = 'CALL';
-      } else if (is3Down) {
-        chosenType = 'PUT';
-      } else {
-        setBotStatusMessage('Monitoring tick momentum... waiting for 3 consecutive directional ticks.');
-        bgSetTimeout(() => {
-          if (isAutoTradingRef.current) evaluateAndTriggerAutoStrategyRef.current();
-        }, 1200);
-        return;
-      }
-    } else if (strategy.id === 'digit_even_odd_martingale' && currentTicks.length > 0) {
-      const latestQuote = currentTicks[currentTicks.length - 1].quote;
-      const lastDigit = parseInt(latestQuote.toFixed(2).slice(-1), 10);
-      chosenType = lastDigit % 2 === 0 ? 'DIGITEVEN' : 'DIGITODD';
-    } else if (strategy.id === 'mean_reversion_oscillator' && currentTicks.length >= 10) {
-      const window = currentTicks.slice(-10).map((t) => t.quote);
-      const min = Math.min(...window);
-      const max = Math.max(...window);
-      const current = window[window.length - 1];
-
-      if (current >= max * 0.999) {
-        chosenType = 'PUT';
-      } else if (current <= min * 1.001) {
-        chosenType = 'CALL';
-      }
-    }
-
-    executeTrade(chosenType);
+    executeTrade(strategy.defaultContractType);
   }, [executeTrade, checkAndExecuteSmcBreak, checkAndExecuteContinuousTrade]);
 
   executeTradeRef.current = executeTrade;
@@ -8259,7 +9248,7 @@ export default function App() {
           checkAndExecuteSmcBreakRef.current();
         } else if (
           isAutoTradingRef.current &&
-          selectedStrategyRef.current.id === 'continuous_trade'
+          isContinuousStyleStrategy(selectedStrategyRef.current.id)
         ) {
           checkAndExecuteContinuousTradeRef.current();
         }
@@ -8345,8 +9334,8 @@ export default function App() {
             ? `Virtual Count (${virtualCountLossesRef.current}/${paramsRef.current.virtualCountThreshold ?? 3}) | `
             : '';
 
-          if (selectedStrategyRef.current.id === 'continuous_trade') {
-            // Let Continuous Trade loop manage its own 59s / Post-Martingale pause status message
+          if (isContinuousStyleStrategy(selectedStrategyRef.current.id)) {
+            // Let Continuous Trade / Switch Pattern loop manage its own 59s / Post-Martingale pause status message
           } else if (isInVirtualSwitchRef.current) {
             const curBox = currentVirtualSwitchStageRef.current;
             const vLoss = virtualSwitchLossCountRef.current;
@@ -9966,7 +10955,7 @@ export default function App() {
             setBotStatusMessage(
               `[Backend Reconnected]: Live market feeds & SMC signals resumed. Auto-trading active at Step ${step} ($${currentStake.toFixed(2)}).`
             );
-            if (selectedStrategyRef.current.id === 'continuous_trade') {
+            if (isContinuousStyleStrategy(selectedStrategyRef.current.id)) {
               checkAndExecuteContinuousTradeRef.current();
             } else if (selectedStrategyRef.current.id === 'smc_structure_confluence') {
               checkAndExecuteSmcBreakRef.current();
@@ -10169,7 +11158,7 @@ export default function App() {
         }
 
         if (isAutoTradingRef.current) {
-          if (selectedStrategyRef.current.id === 'continuous_trade') {
+          if (isContinuousStyleStrategy(selectedStrategyRef.current.id)) {
             checkAndExecuteContinuousTradeRef.current();
           } else if (selectedStrategyRef.current.id === 'smc_structure_confluence') {
             checkAndExecuteSmcBreakRef.current();
@@ -10214,7 +11203,7 @@ export default function App() {
         }
 
         if (isAutoTradingRef.current) {
-          if (selectedStrategyRef.current.id === 'continuous_trade') {
+          if (isContinuousStyleStrategy(selectedStrategyRef.current.id)) {
             checkAndExecuteContinuousTradeRef.current();
           } else if (selectedStrategyRef.current.id === 'smc_structure_confluence') {
             checkAndExecuteSmcBreakRef.current();
@@ -10341,7 +11330,7 @@ export default function App() {
         }
 
         if (isAutoTradingRef.current) {
-          if (selectedStrategyRef.current.id === 'continuous_trade') {
+          if (isContinuousStyleStrategy(selectedStrategyRef.current.id)) {
             checkAndExecuteContinuousTradeRef.current();
           } else if (selectedStrategyRef.current.id === 'smc_structure_confluence') {
             checkAndExecuteSmcBreakRef.current();
@@ -10887,12 +11876,17 @@ export default function App() {
       const currentStake = calculateCurrentStake();
       const step = currentMartingaleStepRef.current;
 
-      if (selectedStrategy.id === 'continuous_trade') {
+      if (isContinuousStyleStrategy(selectedStrategy.id)) {
+        const isSwitchPatternStart = selectedStrategy.id === 'switch_pattern';
         const sym = params.symbol;
-        const currentChochDir = getLatestChochDirection(sym);
-        continuousDirectionRef.current[sym] = currentChochDir;
-        const actionLabel = currentChochDir === 'CALL' ? 'BUY (Rise)' : 'SELL (Fall)';
-        const chochLabel = currentChochDir === 'CALL' ? 'Bullish CHoCH' : 'Bearish CHoCH';
+        const initialDir = isSwitchPatternStart
+          ? getSwitchPatternDirection(sym)
+          : getLatestChochDirection(sym);
+        continuousDirectionRef.current[sym] = initialDir;
+        const actionLabel = initialDir === 'CALL' ? 'BUY (Rise)' : 'SELL (Fall)';
+        const reasonLabel = isSwitchPatternStart
+          ? (initialDir === 'CALL' ? 'Bull Candle' : 'Bear Candle')
+          : (initialDir === 'CALL' ? 'Bullish CHoCH' : 'Bearish CHoCH');
         const secondInCandle = nowSec % curGran;
         const triggerSec = curGran - 1;
         const triggerLabel = formatCandleSecondLabel(triggerSec);
@@ -10903,14 +11897,21 @@ export default function App() {
           derivWs.subscribeMultiMarkets(selectedMarketsRef.current, curGran);
           for (const s of selectedMarketsRef.current) {
             initializeMarketCandlesIfEmpty(s);
-            continuousDirectionRef.current[s] = getLatestChochDirection(s);
+            continuousDirectionRef.current[s] = isSwitchPatternStart
+              ? getSwitchPatternDirection(s)
+              : getLatestChochDirection(s);
           }
         }
 
+        const startTag = isSwitchPatternStart ? 'Switch Pattern Started' : 'Continuous Trade Started';
+        const ruleText = isSwitchPatternStart
+          ? `Following live Bull/Bear candle direction (${actionLabel}) at ${triggerLabel} of every ${tfOpt.label} candle`
+          : `Continuous ${actionLabel} at ${triggerLabel} of every ${tfOpt.label} candle`;
+
         setBotStatusMessage(
-          `[Continuous Trade Started | $${currentStake.toFixed(2)}${
+          `[${startTag} | $${currentStake.toFixed(2)}${
             step > 0 ? ` (Martingale Step ${step})` : ''
-          }]: Detected ${chochLabel} on ${params.symbolName} -> Continuous ${actionLabel} at ${triggerLabel} of every ${tfOpt.label} candle. Next entry in ${formatCandleSecondLabel(secToTrigger)}...`
+          }]: Detected ${reasonLabel} on ${params.symbolName} -> ${ruleText}. Next entry in ${formatCandleSecondLabel(secToTrigger)}...`
         );
         checkAndExecuteContinuousTradeRef.current();
       } else if (multiMarketEnabledRef.current) {
@@ -11023,6 +12024,14 @@ export default function App() {
     isInModeShiftVirtualRef.current = false;
     setModeShiftVirtualLosses(0);
     modeShiftVirtualLossesRef.current = 0;
+    applyGlobalRatioState({
+      ratioLossCount: 0,
+      ratioAccumulatedLoss: 0,
+      isInRatioStepRecovery: false,
+      ratioRecoveryNeedsTriggerWin: false,
+      ratioStepWinStreak: 0,
+      ratioStepStake: 0,
+    });
 
     // Reset all Individual Multi-Market independent Martingales as well
     setMarketMartingaleStates({});
@@ -11062,6 +12071,12 @@ export default function App() {
       virtualCountLosses: 0,
       isInModeShiftVirtual: false,
       modeShiftVirtualLosses: 0,
+      ratioLossCount: 0,
+      ratioAccumulatedLoss: 0,
+      isInRatioStepRecovery: false,
+      ratioRecoveryNeedsTriggerWin: false,
+      ratioStepWinStreak: 0,
+      ratioStepStake: 0,
     });
 
     setBotStatusMessage(
@@ -11244,7 +12259,7 @@ export default function App() {
           onSmcUpdate={(res) => {
             latestSmcResultRef.current = res;
             if (isAutoTradingRef.current) {
-              if (selectedStrategyRef.current.id === 'continuous_trade') {
+              if (isContinuousStyleStrategy(selectedStrategyRef.current.id)) {
                 checkAndExecuteContinuousTradeRef.current(res);
               } else if (selectedStrategyRef.current.id === 'smc_structure_confluence') {
                 checkAndExecuteSmcBreakRef.current(res);
@@ -11257,14 +12272,20 @@ export default function App() {
         <TradingSection
           params={params}
           onUpdateParams={(newParams) => {
-            const mergedParams: TradeParameters = { ...paramsRef.current, ...newParams };
+            const normalizedNewParams: Partial<TradeParameters> = { ...newParams };
+            if (newParams.ratioRecoveryEnabled === true) {
+              normalizedNewParams.inInterModeEnabled = false;
+            } else if (newParams.inInterModeEnabled === true) {
+              normalizedNewParams.ratioRecoveryEnabled = false;
+            }
+            const mergedParams: TradeParameters = { ...paramsRef.current, ...normalizedNewParams };
             paramsRef.current = mergedParams;
             setParams((prev) => {
-              const updated = { ...prev, ...newParams };
+              const updated = { ...prev, ...normalizedNewParams };
               autoRecoveryStorage.saveTradingParams(updated);
               return updated;
             });
-            if (newParams.pauseTradeEnabled === false) {
+            if (normalizedNewParams.pauseTradeEnabled === false) {
               setIsPausedAwaitingSignal(false);
               isPausedAwaitingSignalRef.current = false;
               setRecoveryLockedMarket(null);
@@ -11273,7 +12294,7 @@ export default function App() {
               cycleLossCountRef.current = 0;
               pausedFromMarketRef.current = null;
             }
-            if (newParams.virtualHookEnabled === false) {
+            if (normalizedNewParams.virtualHookEnabled === false) {
               setIsInVirtualHook(false);
               isInVirtualHookRef.current = false;
               setVirtualHookLossCount(0);
@@ -11281,7 +12302,7 @@ export default function App() {
               setRealConsecutiveLosses(0);
               realConsecutiveLossesRef.current = 0;
             }
-            if (newParams.virtualShiftEnabled === false) {
+            if (normalizedNewParams.virtualShiftEnabled === false) {
               setIsInVirtualShift(false);
               isInVirtualShiftRef.current = false;
               setVirtualShiftRealLosses(0);
@@ -11289,7 +12310,7 @@ export default function App() {
               setVirtualShiftLossCount(0);
               virtualShiftLossCountRef.current = 0;
             }
-            if (newParams.virtualSwitchEnabled === false) {
+            if (normalizedNewParams.virtualSwitchEnabled === false) {
               setIsInVirtualSwitch(false);
               isInVirtualSwitchRef.current = false;
               setVirtualSwitchLossCount(0);
@@ -11297,26 +12318,109 @@ export default function App() {
               setRealConsecutiveLosses(0);
               realConsecutiveLossesRef.current = 0;
             }
-            if (newParams.virtualCountEnabled === true) {
+            if (normalizedNewParams.virtualCountEnabled === true) {
               setIsInVirtualCount(true);
               isInVirtualCountRef.current = true;
               setVirtualCountLosses(0);
               virtualCountLossesRef.current = 0;
-            } else if (newParams.virtualCountEnabled === false) {
+            } else if (normalizedNewParams.virtualCountEnabled === false) {
               setIsInVirtualCount(false);
               isInVirtualCountRef.current = false;
               setVirtualCountLosses(0);
               virtualCountLossesRef.current = 0;
             } else if (
-              typeof newParams.virtualCountThreshold === 'number' &&
+              typeof normalizedNewParams.virtualCountThreshold === 'number' &&
               mergedParams.virtualCountEnabled &&
               isInVirtualCountRef.current &&
-              virtualCountLossesRef.current >= Math.max(1, newParams.virtualCountThreshold)
+              virtualCountLossesRef.current >= Math.max(1, normalizedNewParams.virtualCountThreshold)
             ) {
               setIsInVirtualCount(false);
               isInVirtualCountRef.current = false;
             }
-            if (newParams.inInterModeEnabled === false) {
+            if (normalizedNewParams.ratioRecoveryEnabled === false) {
+              applyGlobalRatioState({
+                ratioLossCount: 0,
+                ratioAccumulatedLoss: 0,
+                isInRatioStepRecovery: false,
+                ratioRecoveryNeedsTriggerWin: false,
+                ratioStepWinStreak: 0,
+                ratioStepStake: 0,
+              });
+              const curMarkets = marketMartingaleStatesRef.current;
+              if (Object.keys(curMarkets).length > 0) {
+                const updatedMarkets: Record<string, MarketMartingaleState> = {};
+                Object.entries(curMarkets).forEach(([symKey, mVal]) => {
+                  updatedMarkets[symKey] = {
+                    ...mVal,
+                    ratioLossCount: 0,
+                    ratioAccumulatedLoss: 0,
+                    isInRatioStepRecovery: false,
+                    ratioRecoveryNeedsTriggerWin: false,
+                    ratioStepWinStreak: 0,
+                    ratioStepStake: 0,
+                  };
+                });
+                marketMartingaleStatesRef.current = updatedMarkets;
+                setMarketMartingaleStates(updatedMarkets);
+                autoRecoveryStorage.saveMarketMartingaleStates(updatedMarkets);
+              }
+            } else if (mergedParams.ratioRecoveryEnabled) {
+              const safeCountSync = Math.max(1, Math.round(mergedParams.ratioRecoveryCountToSwitch ?? 3));
+              const safeStepsSync = Math.max(1, Math.round(mergedParams.ratioRecoverySteps ?? 3));
+              const payoutSync = mergedParams.autoMartingalePayoutPercent || 83;
+              if (
+                normalizedNewParams.ratioRecoveryEnabled === true ||
+                normalizedNewParams.ratioRecoveryCountToSwitch !== undefined ||
+                normalizedNewParams.ratioRecoverySteps !== undefined ||
+                normalizedNewParams.autoMartingalePayoutPercent !== undefined
+              ) {
+                const gRatio = getGlobalRatioState();
+                if (gRatio.isInRatioStepRecovery && !gRatio.ratioRecoveryNeedsTriggerWin && gRatio.ratioAccumulatedLoss > 0.01) {
+                  applyGlobalRatioState({
+                    ...gRatio,
+                    ratioStepStake: calculateStepFirstStake(gRatio.ratioAccumulatedLoss, safeStepsSync, payoutSync),
+                  });
+                } else if (!gRatio.isInRatioStepRecovery && gRatio.ratioLossCount >= safeCountSync && gRatio.ratioAccumulatedLoss > 0.01) {
+                  applyGlobalRatioState({
+                    ...gRatio,
+                    isInRatioStepRecovery: true,
+                    ratioRecoveryNeedsTriggerWin: false,
+                    ratioStepWinStreak: 0,
+                    ratioStepStake: calculateStepFirstStake(gRatio.ratioAccumulatedLoss, safeStepsSync, payoutSync),
+                  });
+                }
+                const curMarkets = marketMartingaleStatesRef.current;
+                let anyMarketChanged = false;
+                const syncedMarkets: Record<string, MarketMartingaleState> = {};
+                Object.entries(curMarkets).forEach(([symKey, mVal]) => {
+                  const mRatio = extractMarketRatioState(mVal);
+                  if (mRatio.isInRatioStepRecovery && !mRatio.ratioRecoveryNeedsTriggerWin && mRatio.ratioAccumulatedLoss > 0.01) {
+                    anyMarketChanged = true;
+                    syncedMarkets[symKey] = {
+                      ...mVal,
+                      ratioStepStake: calculateStepFirstStake(mRatio.ratioAccumulatedLoss, safeStepsSync, payoutSync),
+                    };
+                  } else if (!mRatio.isInRatioStepRecovery && mRatio.ratioLossCount >= safeCountSync && mRatio.ratioAccumulatedLoss > 0.01) {
+                    anyMarketChanged = true;
+                    syncedMarkets[symKey] = {
+                      ...mVal,
+                      isInRatioStepRecovery: true,
+                      ratioRecoveryNeedsTriggerWin: false,
+                      ratioStepWinStreak: 0,
+                      ratioStepStake: calculateStepFirstStake(mRatio.ratioAccumulatedLoss, safeStepsSync, payoutSync),
+                    };
+                  } else {
+                    syncedMarkets[symKey] = mVal;
+                  }
+                });
+                if (anyMarketChanged) {
+                  marketMartingaleStatesRef.current = syncedMarkets;
+                  setMarketMartingaleStates(syncedMarkets);
+                  autoRecoveryStorage.saveMarketMartingaleStates(syncedMarkets);
+                }
+              }
+            }
+            if (normalizedNewParams.inInterModeEnabled === false) {
               setCurrentMode(0);
               currentModeRef.current = 0;
               setDefaultModeLossCount(0);
@@ -11435,8 +12539,9 @@ export default function App() {
               realConsecutiveLosses: (newParams.virtualHookEnabled === false || newParams.virtualSwitchEnabled === false) ? 0 : realConsecutiveLossesRef.current,
               isInVirtualCount: newParams.virtualCountEnabled === false ? false : isInVirtualCountRef.current,
               virtualCountLosses: newParams.virtualCountEnabled === false ? 0 : virtualCountLossesRef.current,
-              isInModeShiftVirtual: (newParams.inInterModeEnabled === false || newParams.inInterModeVirtualCountEnabled === false) ? false : isInModeShiftVirtualRef.current,
-              modeShiftVirtualLosses: (newParams.inInterModeEnabled === false || newParams.inInterModeVirtualCountEnabled === false) ? 0 : modeShiftVirtualLossesRef.current,
+              isInModeShiftVirtual: (normalizedNewParams.inInterModeEnabled === false || newParams.inInterModeVirtualCountEnabled === false) ? false : isInModeShiftVirtualRef.current,
+              modeShiftVirtualLosses: (normalizedNewParams.inInterModeEnabled === false || newParams.inInterModeVirtualCountEnabled === false) ? 0 : modeShiftVirtualLossesRef.current,
+              ...getGlobalRatioState(),
             });
           }}
           selectedStrategy={selectedStrategy}
@@ -11501,6 +12606,12 @@ export default function App() {
           virtualCountLosses={virtualCountLosses}
           isInModeShiftVirtual={isInModeShiftVirtual}
           modeShiftVirtualLosses={modeShiftVirtualLosses}
+          ratioLossCount={ratioLossCount}
+          ratioAccumulatedLoss={ratioAccumulatedLoss}
+          isInRatioStepRecovery={isInRatioStepRecovery}
+          ratioRecoveryNeedsTriggerWin={ratioRecoveryNeedsTriggerWin}
+          ratioStepWinStreak={ratioStepWinStreak}
+          ratioStepStake={ratioStepStake}
           individualMultiMarketEnabled={individualMultiMarketEnabled}
           onToggleIndividualMultiMarket={handleToggleIndividualMultiMarket}
           marketMartingaleStates={marketMartingaleStates}

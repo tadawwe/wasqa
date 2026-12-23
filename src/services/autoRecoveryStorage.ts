@@ -20,6 +20,7 @@ const STORAGE_KEY_STARTING_BALANCE = 'deriv_persisted_starting_balance';
 const STORAGE_KEY_CORRECTED_LOSSES = 'deriv_corrected_loss_items';
 const STORAGE_KEY_MULTIMARKET_MAXIMIZED = 'deriv_multimarket_maximized';
 const STORAGE_KEY_ININTERMODE_MAXIMIZED = 'deriv_inintermode_maximized';
+const STORAGE_KEY_RATIORECOVERY_MAXIMIZED = 'deriv_ratiorecovery_maximized';
 const STORAGE_KEY_INDIVIDUAL_MARTINGALE = 'deriv_individual_market_martingale';
 const STORAGE_KEY_ACTIVE_TRADES = 'deriv_persisted_active_trades';
 const STORAGE_KEY_VIRTUAL_COUNT_MINIMIZED = 'deriv_virtual_count_minimized';
@@ -145,6 +146,12 @@ export interface PersistedMartingaleState {
   virtualCountLosses?: number;
   isInModeShiftVirtual?: boolean;
   modeShiftVirtualLosses?: number;
+  ratioLossCount?: number;
+  ratioAccumulatedLoss?: number;
+  isInRatioStepRecovery?: boolean;
+  ratioRecoveryNeedsTriggerWin?: boolean;
+  ratioStepWinStreak?: number;
+  ratioStepStake?: number;
 }
 
 export interface PersistedSession {
@@ -230,6 +237,13 @@ export const autoRecoveryStorage = {
           modesConfig: normalizeModesConfig(parsed.modesConfig),
           inInterModeVirtualCountEnabled: parsed.inInterModeVirtualCountEnabled ?? false,
           inInterModeVirtualCountThreshold: parsed.inInterModeVirtualCountThreshold ?? 2,
+          ratioRecoveryEnabled: parsed.ratioRecoveryEnabled ?? false,
+          ratioRecoveryCountToSwitch: parsed.ratioRecoveryCountToSwitch
+            ? Math.max(1, Math.min(50, Math.round(Number(parsed.ratioRecoveryCountToSwitch))))
+            : 3,
+          ratioRecoverySteps: parsed.ratioRecoverySteps
+            ? Math.max(1, Math.min(50, Math.round(Number(parsed.ratioRecoverySteps))))
+            : 3,
           virtualHookEnabled: parsed.virtualHookEnabled ?? false,
           virtualHookLossThreshold: parsed.virtualHookLossThreshold ?? 1,
           virtualHookVirtualStake: parsed.virtualHookVirtualStake ?? (parsed.stake ?? 0.35),
@@ -789,6 +803,25 @@ export const autoRecoveryStorage = {
       }
     } catch {}
     return false; // Default to false if user has never changed it
+  },
+
+  // Save & Load Ratio Recovery section minimized/maximized state
+  saveRatioRecoveryMaximized(isMax: boolean): void {
+    try {
+      localStorage.setItem(STORAGE_KEY_RATIORECOVERY_MAXIMIZED, String(isMax));
+    } catch (e) {
+      console.warn('Failed to save ratio recovery maximized state', e);
+    }
+  },
+
+  loadRatioRecoveryMaximized(): boolean {
+    try {
+      const val = localStorage.getItem(STORAGE_KEY_RATIORECOVERY_MAXIMIZED);
+      if (val !== null) {
+        return val === 'true';
+      }
+    } catch {}
+    return true; // Default to true so "Count to Switch" and "Recovery Steps" are immediately accessible
   },
 
   // Save & Load Virtual Count section minimized state
